@@ -209,10 +209,16 @@ Runs every combination of
 | threads per pod | `1 2 4 8 16 32` | `MATRIX_THREADS="1 8 32"` |
 | object class | `large small` | `MATRIX_SIZES=small` |
 | operation | PUT, GET, DELETE | – |
+| delete order | after each cell (`MATRIX_DELETE=per-cell`) | `MATRIX_DELETE=end` (all PUT + GET first, all DELETE at the end) |
 | length of every test | 10 minutes (`MATRIX_MODE=time`, `DURATION=600`) | `DURATION=300`, or `MATRIX_MODE=count` |
 
 = 6 × 6 × 2 cells × 3 operations = **216 tests in a row**, and writes one row per test to
 `benchmarks/results/matrix-<date>.csv` (plus a table in `matrix-<date>.txt`).
+
+**When DELETE runs (`MATRIX_DELETE`):**
+
+- `per-cell` (default): each cell runs PUT → GET → DELETE and frees its objects before the next cell starts (at most one cell's data — ~244 GiB with the defaults — is in S3 at a time).
+- `end`: Pass 1 runs PUT → GET for **every** cell with **zero deletes** (so background deletion/GC on the storage cannot affect subsequent PUT/GET measurements), and Pass 2 runs measured DELETE for every cell at the end (in reverse pod order `1024 → 1` so the StatefulSet only scales down). Note that all cells' object sets (~2.9 million objects, ~1.4 TiB with the defaults) stay in S3 simultaneously until Pass 2 removes them.
 
 **By time or by number of objects** (`MATRIX_MODE`):
 
@@ -247,13 +253,15 @@ over and how many objects DELETE has):
 | small | `MATRIX_SMALL_OBJS=50` | `MATRIX_SMALL_MIN=5000` | `MATRIX_SMALL_MAX=300000` |
 
 and never less than one object per thread. With the defaults the sets of all cells are ~2.9 million objects,
-~1.4 TiB (each cell deletes its set again; the largest cell holds ~244 GiB). `MATRIX_PLAN=1` prints the objects
+~1.4 TiB (with `MATRIX_DELETE=per-cell` each cell deletes its set again and the largest cell holds ~244 GiB; with
+`MATRIX_DELETE=end` all ~1.4 TiB stay in S3 until Pass 2). `MATRIX_PLAN=1` prints the objects
 and data of every cell and the expected time without running anything. The sizes come from an object list (elbencho custom tree
 mode) that elbencho uploads to every pod before a phase; at 1024 pods and 300,000 objects that is ~7 MiB per pod.
 
 ```bash
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PLAN=1                   # the plan only
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S                                 # all 216 tests, 10 min each
+./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_DELETE=end               # all PUT+GET first, all DELETEs at the end
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S DURATION=300                    # 5 min each
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_MODE=count               # every object once per test, no time limit
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PODS="1 4 16" MATRIX_THREADS="1 4 16"   # a smaller grid
@@ -261,9 +269,9 @@ mode) that elbencho uploads to every pod before a phase; at 1024 pods and 300,00
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_RESUME=matrix-20261123-101500           # go on after an interruption
 ```
 
-The order is pods (1 → 1024), then class, then threads, so that the StatefulSet only grows 6 times. A failed cell
-gets `failed` rows and the matrix goes on (`CONTINUE=0` stops it); its objects are deleted. `MATRIX_RESUME=<id>`
-reruns the same grid (from `matrix-<id>.grid`) and only the cells without three good rows. 1024 pods need a cluster
+The order is pods (1 → 1024), then class, then threads, so that the StatefulSet only grows 6 times (with `MATRIX_DELETE=end`, Pass 2 runs DELETE in reverse pod order 1024 → 1 so it only scales down). A failed cell
+gets `failed` rows and the matrix goes on (`CONTINUE=0` stops it); in `per-cell` mode its objects are deleted (in `end` mode no deletes happen during Pass 1). `MATRIX_RESUME=<id>`
+reruns the same grid (from `matrix-<id>.grid`) and only the missing or failed cells/phases. 1024 pods need a cluster
 that can schedule them (pod count per node, IPs); the rollout wait is 30 minutes for this test (`WAIT_TIMEOUT`). The
 pods stay deployed at the end (`./benchmarks/cleanup.sh s3`, or `KEEP=0`).
 

@@ -902,10 +902,11 @@ objects/thread = DATASET_SIZE / (OBJ_SIZE × PODS × THREADS)</pre></div>
 <div class="code"><button class="copy" type="button">העתק</button><pre>./benchmarks/s3/16-range-read.sh S3_ENDPOINT=http://minio.minio.svc:9000 S3_SECRET_NAME=s3-creds \
   PODS=8 THREADS=32 OBJ_SIZE=512m RANGE_BS="64k:1,1m:2,8m:1"</pre></div></div>
 
-      <div class="run"><h3>מטריצת PUT / GET / DELETE <span class="why">216 בדיקות ברצף ו-CSV אחד, 10 דקות לכל בדיקה: PUT ו-GET רצים בלולאה על האובייקטים של התא, DELETE מוחק אותם (עד 10 דקות). עם MATRIX_MODE=count כל אובייקט נכתב, נקרא ונמחק פעם אחת. קודם תוכנית בלבד, אחר כך הריצה; ריצה שנקטעה ממשיכים עם MATRIX_RESUME</span></h3>
+      <div class="run"><h3>מטריצת PUT / GET / DELETE <span class="why">216 בדיקות ברצף ו-CSV אחד, 10 דקות לכל בדיקה: PUT ו-GET רצים בלולאה על האובייקטים של התא, DELETE מוחק אותם (עד 10 דקות). עם MATRIX_DELETE=end כל בדיקות ה-PUT ו-GET רצות קודם בלי מחיקות בכלל וכל ה-DELETE רצים בסוף; עם MATRIX_MODE=count כל אובייקט נכתב, נקרא ונמחק פעם אחת. קודם תוכנית בלבד, אחר כך הריצה; ריצה שנקטעה ממשיכים עם MATRIX_RESUME</span></h3>
 <div class="code"><button class="copy" type="button">העתק</button><pre>E="S3_ENDPOINT=http://s3-1:9000,http://s3-2:9000 S3_SECRET_NAME=s3-creds"
 ./benchmarks/s3/18-put-get-delete-matrix.sh $E MATRIX_PLAN=1     <span class="c"># רק התוכנית: אובייקטים ונפח לכל תא</span>
 ./benchmarks/s3/18-put-get-delete-matrix.sh $E                   <span class="c"># 216 הבדיקות, 10 דקות כל אחת → results/matrix-&lt;תאריך&gt;.csv</span>
+./benchmarks/s3/18-put-get-delete-matrix.sh $E MATRIX_DELETE=end <span class="c"># כל ה-PUT+GET קודם (בלי מחיקות), וכל ה-DELETE בסוף</span>
 ./benchmarks/s3/18-put-get-delete-matrix.sh $E DURATION=300      <span class="c"># 5 דקות לבדיקה</span>
 ./benchmarks/s3/18-put-get-delete-matrix.sh $E MATRIX_MODE=count <span class="c"># לפי כמות: כל אובייקט פעם אחת, בלי הגבלת זמן</span>
 ./benchmarks/s3/18-put-get-delete-matrix.sh $E MATRIX_RESUME=matrix-20261123-101500   <span class="c"># המשך / הרצה חוזרת של תאים שנכשלו</span>

@@ -237,6 +237,14 @@ fi
 # count = every phase handles every object exactly once, as long as that takes
 : "${MATRIX_MODE:=time}"
 case "$MATRIX_MODE" in time|count) ;; *) die "MATRIX_MODE must be time or count, got '$MATRIX_MODE'" ;; esac
+# per-cell = PUT -> GET -> DELETE per cell (default; only one cell's objects live in S3 at a time)
+# end      = PUT -> GET for every cell first (zero deletes during the sweep, so deletion GC cannot affect PUT/GET),
+#            then measured DELETE for every cell at the end (reverse pod order so the StatefulSet only scales down)
+: "${MATRIX_DELETE:=per-cell}"
+case "$MATRIX_DELETE" in per-cell|end) ;; *) die "MATRIX_DELETE must be per-cell or end, got '$MATRIX_DELETE'" ;; esac
+: "${PGD_PHASES:=all}"
+case "$PGD_PHASES" in all|put-get|delete) ;; *) die "PGD_PHASES must be all, put-get or delete, got '$PGD_PHASES'" ;; esac
+: "${MATRIX_SEED:=42}"
 if [[ $TEST == 18 || $TEST == pgd ]]; then
   : "${DURATION:=600}"         # 10 min per measured run (the default DURATION of the other tests is 300)
   [ "$DURATION" -ge 1 ] 2>/dev/null || die "DURATION must be seconds >= 1, got '$DURATION'"
@@ -283,7 +291,11 @@ if [ "$TEST" = 18 ]; then
     [ -f "$RESULTS_DIR/$MATRIX_ID.csv" ] && [ -f "$RESULTS_DIR/$MATRIX_ID.grid" ] || die "MATRIX_RESUME: $RESULTS_DIR/$MATRIX_ID.csv / .grid not found"
     # shellcheck disable=SC1090
     source "$RESULTS_DIR/$MATRIX_ID.grid"   # the grid of the first run: the test numbers depend on it
-    log "resuming $MATRIX_ID: cells with all three results are skipped, the others run (again)"
+    if [ "$MATRIX_DELETE" = end ]; then
+      log "resuming $MATRIX_ID (delete at end): completed PUT/GET and DELETE phases are skipped, the others run (again)"
+    else
+      log "resuming $MATRIX_ID: cells with all three results are skipped, the others run (again)"
+    fi
   else
     MATRIX_ID=matrix-$(date +%Y%m%d-%H%M%S)${MATRIX_TAG:+-$MATRIX_TAG}
   fi
@@ -293,16 +305,18 @@ if [ "$TEST" = 18 ]; then
     [ "${!v}" -ge 1 ] 2>/dev/null || die "$v must be a number >= 1, got '${!v}'"
   done
   MATRIX_CSV="$RESULTS_DIR/$MATRIX_ID.csv"
-  export MATRIX_MODE DURATION MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX
+  export MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX
   if [ -z "${MATRIX_RESUME:-}" ]; then
-    for v in MATRIX_MODE DURATION MATRIX_PODS MATRIX_THREADS MATRIX_SIZES MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN \
+    for v in MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_PODS MATRIX_THREADS MATRIX_SIZES MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN \
              MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX; do printf '%s=%q\n' "$v" "${!v}"; done > "$RESULTS_DIR/$MATRIX_ID.grid"
     echo "$MATRIX_HDR" > "$MATRIX_CSV"
   fi
   ncell=0; for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do ncell=$((ncell + 1)); done; done; done
   total=$((ncell * 3))
+  rev_pods=""; for p in $MATRIX_PODS; do rev_pods="$p${rev_pods:+ $rev_pods}"; done
+  step=$([ "$MATRIX_DELETE" = end ] && echo 2 || echo 3)
   # the plan: objects and data per cell. elbencho uploads the object list (treefile) to every pod before each
-  # phase, so its size x PODS is what the controller pod sends 3 times per cell
+  # phase, so its size x PODS is what the controller pod sends per phase
   {
     printf '%-9s %-6s %5s %7s %8s %9s %10s %18s\n' tests class pods threads objects obj/thr data "treefile x pods"
     n=0; tobj=0; tdata=0
@@ -310,12 +324,15 @@ if [ "$TEST" = 18 ]; then
       read -r lo hi <<< "$(pgd_range "$s")"
       for t in $MATRIX_THREADS; do
         f=$(pgd_objects "$s" "$p" "$t"); d=$(( f * (lo + hi) / 2 )); tobj=$((tobj + f)); tdata=$((tdata + d))
-        printf '%-9s %-6s %5s %7s %8s %9s %10s %18s\n' "$((n + 1))-$((n + 3))" "$s" "$p" "$t" "$f" "$((f / (p * t)))" \
+        printf '%-9s %-6s %5s %7s %8s %9s %10s %18s\n' "$((n + 1))-$((n + step))" "$s" "$p" "$t" "$f" "$((f / (p * t)))" \
           "$(hr "$d")" "$(hr $((f * 24))) x $p"
-        n=$((n + 3))
+        n=$((n + step))
       done
     done; done
-    if [ "$MATRIX_MODE" = time ]; then
+    if [ "$MATRIX_DELETE" = end ]; then
+      echo "$total tests ($ncell cells: Pass 1 = PUT / GET tests 1-$((ncell * 2)), Pass 2 = DELETE tests $((ncell * 2 + 1))-$total in reverse pod order: $rev_pods)."
+      echo "Object sets of all cells: $tobj objects, $(hr "$tdata") — ALL stay in S3 simultaneously until Pass 2 deletes them."
+    elif [ "$MATRIX_MODE" = time ]; then
       echo "$total tests ($ncell cells x PUT / GET / DELETE). Object sets of all cells: $tobj objects, $(hr "$tdata") (each written once, then PUT overwrites it for ${DURATION}s; each cell deletes its set)."
     else
       echo "$total tests ($ncell cells x PUT / GET / DELETE): $tobj objects, $(hr "$tdata") written in total (each cell deletes its objects)."
@@ -329,32 +346,100 @@ if [ "$TEST" = 18 ]; then
     fi
   } | tee "$RESULTS_DIR/$MATRIX_ID.plan"
   [ "${MATRIX_PLAN:-0}" = 1 ] && { log "MATRIX_PLAN=1: plan only, nothing was run"; exit 0; }
-  cell_rows() { awk -F, -v a="$1" 'NR > 1 && $1 > a && $1 <= a + 3' "$MATRIX_CSV"; }   # the 3 rows of the cell after test a
-  n=0; nfail=0
-  for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
-    base=$n; n=$((n + 3))
-    if [ -n "${MATRIX_RESUME:-}" ]; then
-      rows=$(cell_rows "$base")
-      if [ "$(printf '%s\n' "$rows" | grep -c .)" = 3 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
-      awk -F, -v a="$base" 'NR == 1 || !($1 > a && $1 <= a + 3)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
+  nfail=0
+  if [ "$MATRIX_DELETE" = per-cell ]; then
+    cell_rows() { awk -F, -v a="$1" 'NR > 1 && $1 > a && $1 <= a + 3' "$MATRIX_CSV"; }   # the 3 rows of the cell after test a
+    n=0
+    for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
+      base=$n; n=$((n + 3))
+      if [ -n "${MATRIX_RESUME:-}" ]; then
+        rows=$(cell_rows "$base")
+        if [ "$(printf '%s\n' "$rows" | grep -c .)" = 3 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
+        awk -F, -v a="$base" 'NR == 1 || !($1 > a && $1 <= a + 3)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
+      fi
+      log "matrix: tests $((base + 1))-$((base + 3)) of $total: PUT / GET / DELETE of $s objects ($(
+        [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
+      rc=0
+      "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
+        MATRIX_SEQ="$base" PGD_PHASES=all KEEP=1 || rc=$?
+      k=0
+      for op in PUT GET DELETE; do   # a cell that died before its rows were written: "failed" rows
+        k=$((k + 1))
+        awk -F, -v x=$((base + k)) 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV" && continue
+        matrix_row test_no=$((base + k)) matrix_id="$MATRIX_ID" operation=$op size_class="$s" pods="$p" threads_per_pod="$t" \
+          object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
+      done
+      if [ "$rc" != 0 ]; then
+        nfail=$((nfail + 1)); warn "matrix: cell PODS=$p THREADS=$t $s failed (exit $rc)"
+        [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; break 3; }
+      fi
+    done; done; done
+  else
+    # MATRIX_DELETE=end: Pass 1 runs PUT + GET for every cell (zero deletes), Pass 2 runs measured DELETE for every cell
+    log "matrix: pass 1/2 — PUT / GET for all $ncell cells (tests 1-$((ncell * 2)); no deletes until pass 2)"
+    n=0; stop=0
+    for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
+      base=$n; n=$((n + 2))
+      if [ -n "${MATRIX_RESUME:-}" ]; then
+        rows=$(awk -F, -v a="$base" 'NR > 1 && $1 > a && $1 <= a + 2' "$MATRIX_CSV")
+        if [ "$(printf '%s\n' "$rows" | grep -c .)" = 2 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
+        awk -F, -v a="$base" 'NR == 1 || !($1 > a && $1 <= a + 2)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
+        # Rerunning PUT/GET recreates this cell's objects, so drop any prior DELETE row so Pass 2 deletes them again
+        awk -F, -v s="$s" -v p="$p" -v t="$t" 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; print; next }
+          !($(h["operation"]) == "DELETE" && $(h["size_class"]) == s && $(h["pods"]) == p && $(h["threads_per_pod"]) == t)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
+      fi
+      log "matrix: tests $((base + 1))-$((base + 2)) of $total: PUT / GET of $s objects ($(
+        [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
+      rc=0
+      "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
+        MATRIX_SEQ="$base" PGD_PHASES=put-get KEEP=1 || rc=$?
+      k=0
+      for op in PUT GET; do
+        k=$((k + 1))
+        awk -F, -v x=$((base + k)) 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV" && continue
+        matrix_row test_no=$((base + k)) matrix_id="$MATRIX_ID" operation=$op size_class="$s" pods="$p" threads_per_pod="$t" \
+          object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
+      done
+      if [ "$rc" != 0 ]; then
+        nfail=$((nfail + 1)); warn "matrix: PUT/GET cell PODS=$p THREADS=$t $s failed (exit $rc)"
+        [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; stop=1; break 3; }
+      fi
+    done; done; done
+    if [ "$stop" = 0 ]; then
+      log "matrix: pass 2/2 — DELETE for all $ncell cells (tests $((ncell * 2 + 1))-$total, pod order: $rev_pods)"
+      n=$((ncell * 2))
+      for p in $rev_pods; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
+        base=$n; n=$((n + 1))
+        if [ -n "${MATRIX_RESUME:-}" ]; then
+          rows=$(awk -F, -v x="$n" 'NR > 1 && $1 == x' "$MATRIX_CSV")
+          if [ "$(printf '%s\n' "$rows" | grep -c .)" = 1 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
+          awk -F, -v x="$n" 'NR == 1 || $1 != x' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
+        fi
+        # Only measure DELETE if this cell's PUT succeeded (otherwise the object set is missing or incomplete)
+        if ! awk -F, -v s="$s" -v p="$p" -v t="$t" 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next }
+            $(h["operation"]) == "PUT" && $(h["size_class"]) == s && $(h["pods"]) == p && $(h["threads_per_pod"]) == t && $(h["verdict"]) != "failed" { ok = 1 }
+            END { exit !ok }' "$MATRIX_CSV"; then
+          warn "matrix: test $n of $total: skipping measured DELETE of $s PODS=$p THREADS=$t (its PUT phase failed)"
+          matrix_row test_no="$n" matrix_id="$MATRIX_ID" operation=DELETE size_class="$s" pods="$p" threads_per_pod="$t" \
+            object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
+          continue
+        fi
+        log "matrix: test $n of $total: DELETE of $s objects ($(
+          [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
+        rc=0
+        "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
+          MATRIX_SEQ="$base" PGD_PHASES=delete KEEP=1 || rc=$?
+        if ! awk -F, -v x="$n" 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV"; then
+          matrix_row test_no="$n" matrix_id="$MATRIX_ID" operation=DELETE size_class="$s" pods="$p" threads_per_pod="$t" \
+            object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
+        fi
+        if [ "$rc" != 0 ]; then
+          nfail=$((nfail + 1)); warn "matrix: DELETE cell PODS=$p THREADS=$t $s failed (exit $rc)"
+          [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; break 3; }
+        fi
+      done; done; done
     fi
-    log "matrix: tests $((base + 1))-$((base + 3)) of $total: PUT / GET / DELETE of $s objects ($(
-      [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
-    rc=0
-    "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
-      MATRIX_SEQ="$base" KEEP=1 || rc=$?
-    k=0
-    for op in PUT GET DELETE; do   # a cell that died before its rows were written: "failed" rows
-      k=$((k + 1))
-      awk -F, -v x=$((base + k)) 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV" && continue
-      matrix_row test_no=$((base + k)) matrix_id="$MATRIX_ID" operation=$op size_class="$s" pods="$p" threads_per_pod="$t" \
-        object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
-    done
-    if [ "$rc" != 0 ]; then
-      nfail=$((nfail + 1)); warn "matrix: cell PODS=$p THREADS=$t $s failed (exit $rc)"
-      [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; break 3; }
-    fi
-  done; done; done
+  fi
   # results in run order (test_no), one line per test
   sort -t, -k1,1n "$MATRIX_CSV" | awk 'NR == 1 || $0 !~ /^test_no,/' > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
   {
@@ -637,7 +722,7 @@ case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be prefer
            MIX_OBJECTS META_DIRS META_FILES EXTRA_ARGS SPREAD CPU CPU_LIMIT MEMORY \
            PODS_PER_NODE TOLERATE_ALL NODE_SELECTOR LAT_READ LAT_WRITE TPUT_LAT_FACTOR DATASET_SIZE IOPS_COVER_MIN \
            DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY \
-           OBJ_CLASS PGD_OBJECTS MATRIX_ID MATRIX_SEQ MATRIX_LARGE MATRIX_SMALL; do
+           OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL; do
     [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
   done
 } > "$RUN_DIR/params.env"

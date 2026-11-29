@@ -100,7 +100,7 @@ mix_test() {
 PGD_AWK='BEGIN { srand(seed); for (i = 0; i < n; i++) { s = lo + int(rand() * (hi - lo + 1)); if (s > hi) s = hi; t += s
   printf "f %d d%d/o%d\n", s, i % 100, i > f } close(f); printf "%d %.0f\n", n, t }'
 pgd_test() {
-  local lo hi tree out nobj bucket="$BUCKET_PREFIX-matrix" pfx c
+  local lo hi tree out nobj bucket="$BUCKET_PREFIX-matrix" pfx c phases="${PGD_PHASES:-all}"
   read -r lo hi <<< "$(pgd_range "$OBJ_CLASS")"
   tree=/tmp/eb/pgd-tree-$RUN_ID.txt
   pfx="pgd/${MATRIX_ID:-$RUN_ID}/$OBJ_CLASS-p$PODS-t$THREADS/"
@@ -109,7 +109,7 @@ pgd_test() {
   read -r nobj PGD_BYTES <<< "$out"
   [ "${nobj:-0}" = "$PGD_OBJECTS" ] && [ "${PGD_BYTES:-0}" -gt 0 ] 2>/dev/null || die "creating the object list in the controller pod failed: $out"
   echo "PGD_BYTES=$PGD_BYTES" >> "$RUN_DIR/params.env"
-  log "$PGD_OBJECTS objects, $(hr "$PGD_BYTES") in total (avg $(hr $(( PGD_BYTES / PGD_OBJECTS )))), prefix $bucket/$pfx"
+  log "$PGD_OBJECTS objects, $(hr "$PGD_BYTES") in total (avg $(hr $(( PGD_BYTES / PGD_OBJECTS )))), prefix $bucket/$pfx (phases: $phases)"
   c=(-t "$THREADS" --treefile "$tree" --treerand -b "$hi" --s3objprefix "$pfx" --lathisto --cpu)
   local tp=() td=() left=0 done_n
   if [ "$MATRIX_MODE" = time ]; then
@@ -117,23 +117,38 @@ pgd_test() {
     # every object exists for GET. DELETE cannot loop (a deleted object is gone, and deleting a missing key
     # "succeeds" in S3 without work): it deletes the set once, with DURATION as the upper limit.
     tp=(--timelimit "$DURATION" --infloop); td=(--timelimit "$DURATION")
-    log "time mode: PUT and GET run ${DURATION}s each, DELETE removes the $PGD_OBJECTS objects (at most ${DURATION}s)"
-    eb prepare 0 ELBENCHO_HOSTS -w "${c[@]}" "$bucket" || RUN_FAILED=put
+    case "$phases" in
+      all)     log "time mode: PUT and GET run ${DURATION}s each, DELETE removes the $PGD_OBJECTS objects (at most ${DURATION}s)" ;;
+      put-get) log "time mode: PUT and GET run ${DURATION}s each (objects stay in S3 for DELETE at the end)" ;;
+      delete)  log "time mode: DELETE removes the $PGD_OBJECTS objects (at most ${DURATION}s)" ;;
+    esac
+    if [ "$phases" != delete ]; then
+      eb prepare 0 ELBENCHO_HOSTS -w "${c[@]}" "$bucket" || RUN_FAILED=put
+    fi
   fi
-  if [ -n "$RUN_FAILED" ]; then :
-  elif ! eb put 1 ELBENCHO_HOSTS -w "${c[@]}" ${tp[@]+"${tp[@]}"} "$bucket"; then RUN_FAILED=put
-  elif ! eb get 1 ELBENCHO_HOSTS -r --s3fastget "${c[@]}" ${tp[@]+"${tp[@]}"} "$bucket"; then RUN_FAILED=get
-  elif ! eb delete 1 ELBENCHO_HOSTS -F "${c[@]}" ${td[@]+"${td[@]}"} "$bucket"; then RUN_FAILED=delete
-  elif [ "$MATRIX_MODE" = time ]; then   # DELETE stopped by the time limit: the rest is removed below
-    done_n=$(ctl "cat $REMOTE_DIR/delete.csv" 2>/dev/null | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next } /^[0-9]/ { print $(h["entries [last]"]); exit }')
-    [ "${done_n:-0}" -ge "$PGD_OBJECTS" ] 2>/dev/null || { left=1; log "DELETE reached the ${DURATION}s limit after ${done_n:-?} of $PGD_OBJECTS objects"; }
+  if [ "$phases" != delete ]; then
+    if [ -n "$RUN_FAILED" ]; then :
+    elif ! eb put 1 ELBENCHO_HOSTS -w "${c[@]}" ${tp[@]+"${tp[@]}"} "$bucket"; then RUN_FAILED=put
+    elif ! eb get 1 ELBENCHO_HOSTS -r --s3fastget "${c[@]}" ${tp[@]+"${tp[@]}"} "$bucket"; then RUN_FAILED=get
+    fi
+  fi
+  if [ "$phases" != put-get ] && [ -z "$RUN_FAILED" ]; then
+    if ! eb delete 1 ELBENCHO_HOSTS -F "${c[@]}" ${td[@]+"${td[@]}"} "$bucket"; then RUN_FAILED=delete
+    elif [ "$MATRIX_MODE" = time ]; then   # DELETE stopped by the time limit: the rest is removed below
+      done_n=$(ctl "cat $REMOTE_DIR/delete.csv" 2>/dev/null | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next } /^[0-9]/ { print $(h["entries [last]"]); exit }')
+      [ "${done_n:-0}" -ge "$PGD_OBJECTS" ] 2>/dev/null || { left=1; log "DELETE reached the ${DURATION}s limit after ${done_n:-?} of $PGD_OBJECTS objects"; }
+    fi
   fi
   if [ -n "$RUN_FAILED" ] || [ "$left" = 1 ]; then
     [ -n "$RUN_FAILED" ] && warn "phase '$RUN_FAILED' failed"
-    log "removing the remaining objects of this cell (not measured)"
-    eb cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" --treefile "$tree" -b "$hi" --s3objprefix "$pfx" "$bucket" \
-      || warn "cleanup failed: objects under $bucket/$pfx stay (remove them with your S3 tools)"
-    ctl "rm -f $REMOTE_DIR/cleanup.csv $REMOTE_DIR/cleanup.txt" || true   # not a result
+    if [ "$phases" != put-get ]; then
+      log "removing the remaining objects of this cell (not measured)"
+      eb cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" --treefile "$tree" -b "$hi" --s3objprefix "$pfx" "$bucket" \
+        || warn "cleanup failed: objects under $bucket/$pfx stay (remove them with your S3 tools)"
+      ctl "rm -f $REMOTE_DIR/cleanup.csv $REMOTE_DIR/cleanup.txt" || true   # not a result
+    else
+      warn "leaving any written objects under $bucket/$pfx (no deletes during the PUT/GET pass)"
+    fi
   fi
   ctl "rm -f $tree" || true
 }
@@ -201,13 +216,18 @@ storage_lat() {   # storage_lat <PUT|GET|DELETE> <start-epoch> <end-epoch>
     for (i = 1; i <= 4; i++) printf "%s%s", (i > 1 ? " " : ""), ($i ~ /^[0-9.]+([eE][-+]?[0-9]+)?$/) ? sprintf("%.3f", $i * f) : "-"; printf "\n" }'
 }
 
-# The three rows of this cell for the matrix CSV ($RUN_DIR/matrix.csv, and appended to MATRIX_CSV)
+# The rows of this cell for the matrix CSV ($RUN_DIR/matrix.csv, and appended to MATRIX_CSV)
 matrix_rows() {
-  local i=0 ph op w st en vals pct cpu sl last=0 rng rows="$RUN_DIR/matrix.csv"
+  local i=0 ph phases op w st en vals pct cpu sl last=0 rng rows="$RUN_DIR/matrix.csv"
+  case "${PGD_PHASES:-all}" in
+    all)     phases="put get delete" ;;
+    put-get) phases="put get" ;;
+    delete)  phases="delete" ;;
+  esac
   rng=$([ "$OBJ_CLASS" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")
   echo "$MATRIX_HDR" > "$rows"
   # phase windows from elbencho's start time + elapsed time ("start end" in epoch seconds)
-  for ph in put get delete; do
+  for ph in $phases; do
     w=""; [ -s "$RUN_DIR/$ph.csv" ] && w=$(awk -F, "$AWK_TIME"'
       NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next }
       /^[0-9]/ { s = iso2epoch($(h["ISO date"])); if (s != "") printf "%.3f %.3f\n", s, s + $(h["time ms [last]"]) / 1000; exit }' "$RUN_DIR/$ph.csv")
@@ -218,7 +238,7 @@ matrix_rows() {
     local pause; pause=$(awk -v l="$last" -v w="$STORAGE_LAT_WAIT" -v n="$(date +%s)" 'BEGIN { x = int(l + w - n + 1); print (x > 0 ? x : 0) }')
     [ "$pause" -gt 0 ] && { log "storage-side latency: waiting ${pause}s for the metrics of the last phase"; sleep "$pause"; }
   fi
-  for ph in put get delete; do
+  for ph in $phases; do
     i=$((i + 1)); op=$(echo "$ph" | tr 'a-z' 'A-Z'); w="WIN_$ph"; w=${!w}
     set -- test_no=$(( ${MATRIX_SEQ:-0} + i )) matrix_id="${MATRIX_ID:-}" operation="$op" size_class="$OBJ_CLASS" \
       object_size_range="$rng" pods="$PODS" threads_per_pod="$THREADS" total_threads=$((PODS * THREADS)) run_mode="$MATRIX_MODE" \

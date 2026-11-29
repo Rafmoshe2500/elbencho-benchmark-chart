@@ -150,7 +150,8 @@ See "Sweeps" below for all kinds.
 ```bash
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PLAN=1        # objects and data of every cell, nothing runs
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S                      # 216 tests, 10 min each -> results/matrix-<date>.csv
-./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_MODE=count     # every object once per test instead of 10 min
+./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_DELETE=end    # all PUT+GET first, all DELETEs at the end
+./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_MODE=count    # every object once per test instead of 10 min
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_RESUME=matrix-20261123-101500   # go on after an interruption
 ```
 Pods `1 … 1024` × threads `1 … 32` × PUT / GET / DELETE × large (1–4 MiB) and small (3–4 KiB) objects of random
