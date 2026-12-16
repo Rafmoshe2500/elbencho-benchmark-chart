@@ -34,6 +34,8 @@ prepare() {
   fi
 }
 
+case "$TEST" in 01|09) [ "$WRITE_MODE" = overwrite ] || die "$PROTO test $TEST: WRITE_MODE=fresh applies to test 03 only (random small writes into new files measure the allocation of sparse files, not a write rate) - run 03 with WRITE_MODE=fresh" ;; esac
+
 run_test() {
   local io=(-t "$THREADS" --iodepth "$IODEPTH" -s "$FILE_SIZE" --direct $SHARE)
   case "$TEST" in
@@ -44,8 +46,9 @@ run_test() {
              # The dataset files are removed first (not measured) and written ONCE, at most DURATION s; no loop,
              # because a second pass would be an overwrite. The read tests prepare the dataset again afterwards.
              log "WRITE_MODE=fresh: removing the dataset files, then writing them as new files (once, at most ${DURATION}s)"
-             local i n=$PODS; [ "$LAYOUT" = single ] && n=1   # single: one shared volume
-             for i in $(seq 0 $((n - 1))); do $K exec "$FULL-$i" -c elbencho -- sh -c 'rm -f /data/f[0-9]*' & done; wait
+             local i p n=$PODS pids=(); [ "$LAYOUT" = single ] && n=1   # single: one shared volume
+             for i in $(seq 0 $((n - 1))); do $K exec "$FULL-$i" -c elbencho -- sh -c 'rm -f /data/f[0-9]*' & pids+=($!); done
+             for p in "${pids[@]}"; do wait "$p" || die "WRITE_MODE=fresh: removing the old files failed - the write would overwrite them"; done
              ds_set dataset "fresh-$RUN_ID"
              eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" --timelimit "$DURATION" "$PATHS"
            else

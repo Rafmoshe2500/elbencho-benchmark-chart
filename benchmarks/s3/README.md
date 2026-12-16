@@ -194,7 +194,9 @@ Defaults: `OBJ_SIZE=256m`, `RANGE_BS=64k:1,1m:2,8m:1` (size of every ranged GET)
 
 A pod on every node (`PODS=auto`, `CPU=auto`), `SWEEP_TEST` with a growing load: THREADS per pod `8 16 32 64 128 256` (03/04: `2 … 64`), 5 min per step. It stops when
 the latency target is missed, when two steps gain less than 3%, or when the pods run out of CPU, and prints
-`BEST within target` with the settings of the best step.
+`BEST within target` with the settings of the best step. After a missed target it bisects between the last step
+within it and the first over it (`FIND_REFINE`, 2 more steps). With `NET_GBPS` (Gbit/s of a node NIC) a full client
+NIC stops it too (`NET-LIMITED`).
 
 ```bash
 ./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=01     # max write IOPS
@@ -203,6 +205,8 @@ the latency target is missed, when two steps gain less than 3%, or when the pods
 ./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=04     # max read throughput
 ./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=02 LAT_READ=1/3 DURATION=120     # own target, 2-min steps
 ./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=02 PODS_PER_NODE=2 SWEEP_THREADS="64 128 256 512"   # pods were CPU-bound
+./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=04 NET_GBPS=25                     # stop when a node's NIC (25 Gbit/s) is full
+./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=01 SWEEP_PODS=auto SWEEP_PODS_PER_NODE="1 2 4"   # does a node need more than one load generator?
 ```
 
 ### 18 – PUT / GET / DELETE matrix (216 tests, one CSV)
@@ -326,6 +330,27 @@ PROM_Q_P99='histogram_quantile(0.99, sum by (le) (increase(minio_api_requests_tt
 
 kubectl -n monitoring port-forward svc/prometheus-operated 9090 &
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S PROM_URL=http://localhost:9090 PROM_Q_AVG="$PROM_Q_AVG" PROM_Q_P99="$PROM_Q_P99"
+```
+
+### 19 – Latency at fixed shares of the maximum (latency curve)
+
+`SWEEP_TEST` (default 02) runs unlimited first (= 100 %), then once per `CURVE_PCTS` value (default `10 25 50 75 90`)
+with every thread rate-limited to that share of the measured MiB/s. One table, `results/curve-<time>.txt`:
+avg / p50 / p99 / p99.9 at every load. The load where p99 starts to climb (the knee) is the load to plan with.
+S3 mixes (05-07) are two coordinated runs and cannot be limited together: use 01 02 03 04 08 09 16.
+
+```bash
+./benchmarks/s3/19-latency-curve.sh $S SWEEP_TEST=02 THREADS=32                       # GET 4k: latency at 10 25 50 75 90 % of the max
+./benchmarks/s3/19-latency-curve.sh $S SWEEP_TEST=01 THREADS=32 CURVE_PCTS="25 50 75 90 95"  # PUT 4k, more points near the top
+./benchmarks/s3/19-latency-curve.sh $S SWEEP_TEST=04 THREADS=8                        # large GETs (MiB/s)
+```
+
+```
+load%     target        ops/s      MiB/s    lat_avg        p50        p99      p99.9 steady    op
+   25         38         9700         38       0.20       0.18       0.45       0.95 ok        READ
+   50         77        19600         77       0.21       0.19       0.52       1.10 ok        READ
+   90        138        35500        138       0.25       0.20       0.95       1.81 ok        READ
+  100        154        39500        154       0.40       0.33       1.28       2.30 ok        READ
 ```
 
 ### 12 – Sweeps: one value at several steps, one table

@@ -66,7 +66,7 @@ for t in $TARGETS; do
   # shellcheck disable=SC2206
   xv="CMP_ARGS_$l"; ex=(${!xv:-})
   for it in $ITEMS; do
-    tn=${it#max:}; tag="$ID-$l-$tn"
+    tn=${it#max:}; tag="$ID-$l-${it/:/-}"
     echo; echo "================= $l ($COMPARE_VAR=$v): $([ "$it" = "$tn" ] && echo "test $tn" || echo "find-max on test $tn") ================="
     common=(${args[@]+"${args[@]}"} "$COMPARE_VAR=$v" "RELEASE_PREFIX=$(printf 'cmp-%s' "$l" | tr 'A-Z' 'a-z')" "SWEEP_TAG=$tag" "SWEEP_TEST=$tn" "RESULTS_DIR=$RESULTS_DIR")
     if [ "$it" = "$tn" ]; then

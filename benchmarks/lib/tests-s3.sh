@@ -304,7 +304,7 @@ post_summary() {
   awk -F, 'FNR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $0~/^[0-9]/{o=$(h["IOPS [first]"]); m=$(h["MiB/s [first]"]); if(FILENAME~/read/){r+=o;rm+=m}else{w+=o;wm+=m}}
     END{t=r+w; sh=(t?100*r/t:0); printf "COMBINED  ops/s read=%d write=%d total=%d  (read share %.1f%%)  MiB/s read=%d write=%d total=%d\n", r,w,t,sh,rm,wm,rm+wm
       # READ_PCT splits the THREADS (readers / writers), not the requests: faster GETs give more than READ_PCT % reads
-      if (t && (sh-want > 5 || want-sh > 5)) printf "NOTE      the request mix is %.0f/%.0f, not the %d/%d thread split: reads and writes have different latencies. For a %d%% request mix set READ_PCT=%d (estimate)\n", sh, 100-sh, want, 100-want, want, (sh>0 && sh<100) ? int(0.5 + 100/(1 + ((100-want)/want)^2 * sh/(100-sh))) : want}' \
+      if (t && want>0 && want<100 && (sh-want > 5 || want-sh > 5)) printf "NOTE      the request mix is %.0f/%.0f, not the %d/%d thread split: reads and writes have different latencies. For a %d%% request mix set READ_PCT=%d (estimate)\n", sh, 100-sh, want, 100-want, want, (sh>0 && sh<100 && want>0 && want<100) ? int(0.5 + 100/(1 + ((100-want)/want)^2 * sh/(100-sh))) : want}' \
     want="$READ_PCT" "$RUN_DIR/mix-read.csv" "$RUN_DIR/mix-write.csv"
 }
 
@@ -316,8 +316,17 @@ s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
   local p="fresh/$RUN_ID/" rc=0
   log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s), removed afterwards"
   eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "$@" --s3objprefix "$p" --timelimit "$DURATION" "$BUCKETS_PATH" || rc=$?
-  log "removing the objects of the fresh run (not measured)"
-  eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
+  # delete only about as many keys per thread as were written (a time-limited run writes far fewer than -N):
+  # written objects / (pods x threads) x 2 for slower and faster threads, at most -N
+  local a=("$@") i wrote per
+  wrote=$(ctl "cat $REMOTE_DIR/$TNAME.csv" 2>/dev/null | awk -F, 'NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next } { print $(h["entries [last]"])+0; exit }') || wrote=
+  for i in "${!a[@]}"; do
+    if [ "${a[$i]}" = -N ] && [ "${wrote:-0}" -gt 0 ] 2>/dev/null; then
+      per=$(( wrote * 2 / (PODS * THREADS) + 16 )); if [ "$per" -lt "${a[$((i + 1))]}" ]; then a[$((i + 1))]=$per; fi
+    fi
+  done
+  log "removing the objects of the fresh run (not measured, up to ${per:-all} keys per thread)"
+  eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "${a[@]}" --s3objprefix "$p" "$BUCKETS_PATH" \
     || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"
   ctl "rm -f $REMOTE_DIR/fresh-cleanup.csv $REMOTE_DIR/fresh-cleanup.txt" || true   # not a result
   return $rc

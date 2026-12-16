@@ -33,6 +33,7 @@ to_milli() { awk -v v="$1" 'BEGIN{ if (v ~ /m$/) printf "%d\n", v+0; else printf
 # A group is a measured phase; the two halves of an S3 mix (mix-read + mix-write) are one group "mix".
 # Reads and writes keep separate latencies, because they have separate targets.
 #   15 ops_cov_pct (spread between repeats, "-" = one run)  16 runs  17 steady (ok | unsteady | -)  18 ops_min  19 ops_max
+#   20 net_pct (busiest node, % of NET_GBPS, "-" = unknown)  21 net_gbps (busiest node)
 # run_rows <run_dir>            one run
 # run_rows repeat_id=<id>       all repeats of a test: median of every value over the runs (CPU: the highest)
 run_rows() {
@@ -57,6 +58,8 @@ run_rows() {
       else { mx(wa, k, $(h["lat_avg_us"])); mx(wp, k, $(h["p99_us"]))
              mx(ra, k, $(h["read_lat_avg_us"])); mx(rp, k, $(h["read_p99_us"])) }   # rwmix: read half
       c=$(h["client_cpu_pct"]); if (c!="" && c+0>=cpu[g]+0) cpu[g]=c
+      x=$(h["net_pct"]); if (x!="" && x!="-" && x+0>=net[g]+0) net[g]=x
+      x=$(h["net_gbps_node"]); if (x!="" && x!="-" && x+0>=ngb[g]+0) ngb[g]=x
       s=$(h["steady"]); if (s=="unsteady") st[g]="unsteady"; else if (s=="ok" && st[g]=="") st[g]="ok"
       thr[g]=(mix ? thr[g]+$(h["threads"]) : $(h["threads"])); qd[g]=$(h["iodepth"]); bs[g]=$(h["block"])
       pods[g]=$(h["pods"]); nc[g]=$(h["nconnect"]); ds[g]=$(h["dataset_gib"])
@@ -64,8 +67,9 @@ run_rows() {
     END { for (i=1;i<=n;i++) { g=order[i]; m=med(ops, g); lo=""; hi=""; sum=0; sq=0
       for (j=1;j<=nr[g];j++) { v=ops[g SUBSEP j]+0; sum+=v; sq+=v*v; if (lo=="" || v<lo) lo=v; if (hi=="" || v>hi) hi=v }
       cv="-"; if (nr[g]>1 && sum>0) { av=sum/nr[g]; var=sq/nr[g]-av*av; if (var<0) var=0; cv=sprintf("%.1f", 100*sqrt(var*nr[g]/(nr[g]-1))/av) }
-      printf "%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%.0f\t%.0f\n", g, m, med(mib, g), ms(med(wa,g)), ms(med(wp,g)), ms(med(ra,g)), ms(med(rp,g)),
-        (cpu[g]==""?"-":cpu[g]), pods[g], thr[g], qd[g], bs[g], (nc[g]==""?"-":nc[g]), (ds[g]==""?"-":ds[g]"G"), cv, nr[g], (st[g]==""?"-":st[g]), lo, hi } }' "$RESULTS_DIR/summary.csv"
+      printf "%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%.0f\t%.0f\t%s\t%s\n", g, m, med(mib, g), ms(med(wa,g)), ms(med(wp,g)), ms(med(ra,g)), ms(med(rp,g)),
+        (cpu[g]==""?"-":cpu[g]), pods[g], thr[g], qd[g], bs[g], (nc[g]==""?"-":nc[g]), (ds[g]==""?"-":ds[g]"G"), cv, nr[g], (st[g]==""?"-":st[g]), lo, hi,
+        (net[g]==""?"-":net[g]), (ngb[g]==""?"-":ngb[g]) } }' "$RESULTS_DIR/summary.csv"
 }
 # Latency targets of a test in ms: "rd_avg rd_p99 wr_avg wr_p99" ("-" = none), from LAT_READ / LAT_WRITE
 # ("avg/p99", e.g. 2/5; "-/5" = only p99, "2" = only avg, empty = no target). Large-block tests (throughput 03/04
@@ -79,12 +83,13 @@ targets() {
 has_targets() { [ -n "${LAT_READ:-}${LAT_WRITE:-}" ]; }
 # verdict <test> <wr_avg> <wr_p99> <rd_avg> <rd_p99> <client_cpu_pct>
 #   client = the load generators were the limit, slo = a latency target was missed, ok
-verdict() {
+verdict() {   # ... [net_pct]: net = the client network was the limit
   # shellcheck disable=SC2046
-  awk -v wa="$2" -v wp="$3" -v ra="$4" -v rp="$5" -v c="$6" -v cm="${CLIENT_CPU_MAX:-80}" -v t="$(targets "$1")" '
+  awk -v wa="$2" -v wp="$3" -v ra="$4" -v rp="$5" -v c="$6" -v nt="${7:-}" -v nm="${NET_MAX_PCT:-80}" -v cm="${CLIENT_CPU_MAX:-80}" -v t="$(targets "$1")" '
     function over(v, lim) { return (v!="-" && v!="" && lim!="-" && v+0 > lim+0) }
     BEGIN { split(t, m, " ")
     if (c!="-" && c!="" && c+0>=cm+0) print "client"
+    else if (nt!="-" && nt!="" && nt+0>=nm+0) print "net"
     else if (over(ra,m[1]) || over(rp,m[2]) || over(wa,m[3]) || over(wp,m[4])) print "slo"
     else print "ok" }'
 }
@@ -130,6 +135,8 @@ command -v helm >/dev/null || die "helm not found"
 : "${MEMORY:=}"                # memory request+limit per daemon, e.g. "16Gi"
 : "${CLIENT_CPU:=1}"           # 1 = measure the CPU the daemons used in every measured phase (cgroup counters)
 : "${CLIENT_CPU_MAX:=80}"      # busiest daemon above this % of its CPU -> the result is client-limited
+: "${NET_GBPS:=}"              # NIC speed of a load generator node in Gbit/s (e.g. 25). Unset: the network is shown, not judged
+: "${NET_MAX_PCT:=80}"         # busiest node above this % of NET_GBPS (one direction) -> the result is NET-LIMITED
 # Latency targets in ms, "avg/p99", for the verdict of every run and where test 17 stops:
 #   LAT_READ  LAT_WRITE   (defaults per protocol in profile.env; TPUT_LAT_FACTOR multiplies them for 03 04 07)
 # Dataset (all protocols): DATASET_SIZE = total size of all pods together. The number of files / objects per
@@ -147,7 +154,7 @@ command -v helm >/dev/null || die "helm not found"
 : "${STEADY_COV:=10}"          # a phase is "unsteady" when the per-interval rate varies more than this % (CoV) ...
 : "${STEADY_DRIFT:=10}"        # ... or the last third differs from the first third by more than this %
 : "${LIVE_INT:=}"              # ms between live samples (console + <phase>.live time series). Default: ~30 samples per phase, 1000-5000
-: "${WRITE_MODE:=overwrite}"   # write tests 01 03 09 (+ s3 01 03): overwrite = rewrite an existing, prepared dataset
+: "${WRITE_MODE:=overwrite}"   # write tests: 03 (nfs, xfs), 01 03 09 (s3). overwrite = rewrite an existing, prepared dataset
                                # fresh = write data that did not exist before (new files / new object keys, removed afterwards)
 : "${HELM_ARGS:=}"             # extra helm args, e.g. "--set tolerations[0].operator=Exists"
 : "${RESULTS_DIR:=$BENCH_DIR/results}"
@@ -203,6 +210,7 @@ case "$TEST" in
   14) TNAME=ai-training ;;         15) TNAME=ai-inference ;;
   16) TNAME=range-read ;;
   17) TNAME=find-max ;;
+  19) TNAME=latency-curve ;;
   18) TNAME=put-get-delete-matrix ;;
   pgd) TNAME=put-get-delete ;;      # one cell of test 18 (PODS, THREADS, OBJ_CLASS); test 18 runs it per cell
   deploy) TNAME=deploy ;;           # only deploy the daemons + controller, for elbencho runs by hand
@@ -496,13 +504,24 @@ fi
 # REPEATS=N (tests 01-11, 16): the whole test runs N times (the dataset is prepared once, the markers skip it
 # afterwards). Every run is a normal run with its own folder; they share REPEAT_ID. The spread between the runs
 # (CoV) says how far a single number can be trusted. Sweeps (12/17) pass REPEATS to every step.
+if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && ! [[ $TEST =~ ^(0[1-9]|1[0-27]|16)$ ]]; then
+  warn "REPEATS=$REPEATS applies to tests 01-11, 16 and the sweeps 12/17 (test 19: one run per load) - test $TEST runs once"
+fi
 if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && [[ $TEST =~ ^(0[1-9]|1[0-16])$ ]]; then
   : "${REPEAT_ID:=rep-$(date +%Y%m%d-%H%M%S)-$PROTO-$TEST}"; export REPEAT_ID
   mkdir -p "$RESULTS_DIR"; rfail=0
   for i in $(seq 1 "$REPEATS"); do
     log "repeat $i of $REPEATS ($REPEAT_ID)"
-    REPEAT_IDX=$i "$0" "$PROTO" "$TEST" || { rfail=$((rfail + 1)); warn "repeat $i failed"; }
+    # the runs keep the deployment (removed once at the end when KEEP=0); PREPARE=always prepares only before run 1
+    rp=$PREPARE; [ "$i" -gt 1 ] && [ "$PREPARE" = always ] && rp=auto
+    KEEP=1 PREPARE=$rp REPEAT_IDX=$i "$0" "$PROTO" "$TEST" || { rfail=$((rfail + 1)); warn "repeat $i failed"; }
   done
+  if [ "$KEEP" != 1 ]; then
+    rel="$RELEASE_PREFIX-$([ "$PROTO" = raw-block ] && echo blk || echo "$PROTO")"
+    [ "$FAMILY" != s3 ] && [ "$LAYOUT" = single ] && rel="$rel-single"
+    log "KEEP=0: removing deployment $rel"
+    "$BENCH_DIR/cleanup.sh" "$PROTO" "RELEASES=$rel" "NAMESPACE=$NAMESPACE" >/dev/null || warn "cleanup of $rel failed"
+  fi
   {
     echo "REPEATS: $PROTO test $TEST, $REPEATS runs ($REPEAT_ID)$([ "$rfail" = 0 ] || echo ", $rfail failed")"
     printf '%-14s %5s %12s %12s %12s %7s %10s %8s %8s %8s %8s %-9s\n' phase runs "ops/s(med)" min max "cov%" "MiB/s(med)" rd_avg rd_p99 wr_avg wr_p99 steady
@@ -524,7 +543,7 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
   : "${SWEEP_TEST:=02}"; : "${SWEEP_THREADS:=}"
   case "$TEST" in
     12) : "${SWEEP_PODS:=1 2 4 8}"; : "${SWEEP_IODEPTH:=}" ;;
-    17) : "${SWEEP_PODS:=$PODS}"; : "${FIND_STOP:=1}"
+    17) : "${SWEEP_PODS:=$PODS}"; : "${FIND_STOP:=1}"; : "${FIND_REFINE:=2}"
         if [ -z "$SWEEP_THREADS${SWEEP_IODEPTH:-}" ]; then
           if [ "$FAMILY" = s3 ]; then
             case "$SWEEP_TEST" in 03|04|16) SWEEP_THREADS="2 4 8 16 32 64" ;; *) SWEEP_THREADS="8 16 32 64 128 256" ;; esac
@@ -536,6 +555,8 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
   esac
   : "${FIND_STOP:=0}"            # 1 = stop a ladder at the first step that misses the target / is client-limited / is flat
   : "${MIN_GAIN:=3}"             # a step that gains less than this % over the best so far counts as flat
+  : "${FIND_REFINE:=0}"          # steps that bisect between the last step within the target and the first over it (17: 2)
+  : "${SWEEP_PODS_PER_NODE:=}"   # with PODS=auto: daemons per node, e.g. "1 2 4" - how many load generators a node needs
   : "${SWEEP_NCONNECT:=}"        # nfs only, e.g. "1 4 8 16"
   case "$SWEEP_TEST" in 03|04) : "${SWEEP_METRIC:=mibs}" ;; *) : "${SWEEP_METRIC:=ops}" ;; esac
   : "${SWEEP_DATASET_SIZE:=}"    # total dataset sizes, e.g. "100g 400g 1600g": where the storage cache ends
@@ -563,64 +584,96 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
   STEPS="$RESULTS_DIR/$SWEEP_ID.tsv"; : > "$STEPS"
   last_dir() { [ -f "$RESULTS_DIR/summary.csv" ] && awk -F, -v id="$SWEEP_ID" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $(h["sweep_id"])==id{d=$(h["run_dir"])} END{print d}' "$RESULTS_DIR/summary.csv"; }
   prev_dir=""; why=""; k_step=0
+  # one step of a ladder: runs SWEEP_TEST, appends its rows to STEPS, sets v (verdict) and m (the metric)
+  # sweep_step <pods> <nconnect> <dataset> <threads> <iodepth> <pods-per-node>   ("_" = not swept)
+  sweep_step() {
+    local p=$1 n=$2 z=$3 t=$4 q=$5 ppn=$6 rc dir rows first load
+    k_step=$((k_step + 1)); local extra=(PODS="$p" SWEEP_ID="$SWEEP_ID")
+    [ "$REPEATS" -gt 1 ] && extra+=(REPEAT_ID="$SWEEP_ID-s$k_step")
+    [ "$n" != _ ] && extra+=(NCONNECT="$n")
+    [ "$t" != _ ] && extra+=(THREADS="$t")
+    [ "$q" != _ ] && extra+=(IODEPTH="$q")
+    [ "$ppn" != _ ] && extra+=(PODS_PER_NODE="$ppn")
+    [ "$z" != _ ] && extra+=("DATASET_SIZE=$z" CACHE_CHECK=warn)
+    log "sweep: test $SWEEP_TEST with ${extra[*]}"
+    rc=0; "$0" "$PROTO" "$SWEEP_TEST" "${extra[@]}" || rc=$?
+    dir=$(last_dir || true)
+    if [ $rc != 0 ] || [ -z "$dir" ] || [ "$dir" = "$prev_dir" ]; then
+      warn "sweep step failed: ${extra[*]}"
+      printf 'failed\t-\t-\t-\t-\t-\t-\t-\t%s\t%s\t%s\t-\t%s\t-\tfailed\t0\n' "$p" "${t/_/-}" "${q/_/-}" "${n/_/-}" >> "$STEPS"
+      v=failed; m=0; return 1
+    fi
+    prev_dir=$dir
+    if [ "$REPEATS" -gt 1 ]; then rows=$(run_rows "repeat_id=$SWEEP_ID-s$k_step"); else rows=$(run_rows "$dir"); fi
+    IFS=$'\t' read -r _g ops mibs wa wp ra rp cpu _rest <<< "$rows"     # first group decides
+    v=$(verdict "$SWEEP_TEST" "$wa" "$wp" "$ra" "$rp" "$cpu" "$(head -1 <<< "$rows" | cut -f20)")
+    m=$ops; [ "$SWEEP_METRIC" = mibs ] && m=$mibs
+    if [ "$v" = ok ] && [ "${REFINING:-0}" = 0 ]; then
+      if awk -v m="$m" -v b="$best" -v g="$MIN_GAIN" 'BEGIN{ exit !(m > b*(1+g/100)) }'; then flat=0; else flat=$((flat+1)); v=flat; fi
+      awk -v m="$m" -v b="$best" 'BEGIN{ exit !(m > b) }' && best=$m
+    fi
+    # the same total load as the step before (AIO emulation caps THREADS x IODEPTH at AIO_MAX_THREADS):
+    # not a new data point, and no evidence of saturation either. Compared: pods:threads:iodepth as elbencho ran
+    # them (emulation runs the capped count as threads at iodepth 1), not their product - 4x8 and 8x4 differ
+    load=$(awk -F'\t' 'NR==1 { print $9 ":" $10 ":" $11 }' <<< "$rows")
+    [ "${REFINING:-0}" = 0 ] && [ -n "$prev_load" ] && [ "$load" = "$prev_load" ] && [ "$v" != slo ] && [ "$v" != client ] && [ "$v" != net ] && v=clamped
+    prev_load=$load
+    first=1
+    # STEPS columns: 1-14 run_rows, 15 verdict, 16 first group of the step, 17-23 run_rows 15-21 (repeats, steady, net)
+    while IFS= read -r row; do [ -n "$row" ] && printf '%s\t%s\t%s\t%s\n' "$(cut -f1-14 <<< "$row")" "$v" "$first" "$(cut -f15- <<< "$row")" >> "$STEPS"; first=0; done <<< "$rows"
+    return 0
+  }
+  # the ladder dimension: IODEPTH or THREADS, whichever has several steps (refinement works on it)
+  lvar=""; [ "$(wc -w <<< "$SWEEP_IODEPTH")" -gt 1 ] && lvar=q; [ -z "$lvar" ] && [ "$(wc -w <<< "$SWEEP_THREADS")" -gt 1 ] && lvar=t
+  for ppn in ${SWEEP_PODS_PER_NODE:-_}; do
   for p in $SWEEP_PODS; do
     for n in ${SWEEP_NCONNECT:-_}; do
       for z in ${SWEEP_DATASET_SIZE:-_}; do
-        best=0; flat=0; prev_load=""
+        best=0; flat=0; prev_load=""; ok_val=""; fail_val=""; stop=""
         for t in ${SWEEP_THREADS:-_}; do
           for q in ${SWEEP_IODEPTH:-_}; do
-            k_step=$((k_step + 1)); extra=(PODS="$p" SWEEP_ID="$SWEEP_ID")
-            [ "$REPEATS" -gt 1 ] && extra+=(REPEAT_ID="$SWEEP_ID-s$k_step")
-            [ "$n" != _ ] && extra+=(NCONNECT="$n")
-            [ "$t" != _ ] && extra+=(THREADS="$t")
-            [ "$q" != _ ] && extra+=(IODEPTH="$q")
-            [ "$z" != _ ] && extra+=("DATASET_SIZE=$z" CACHE_CHECK=warn)
-            log "sweep: test $SWEEP_TEST with ${extra[*]}"
-            rc=0; "$0" "$PROTO" "$SWEEP_TEST" "${extra[@]}" || rc=$?
-            dir=$(last_dir || true)
-            if [ $rc != 0 ] || [ -z "$dir" ] || [ "$dir" = "$prev_dir" ]; then
-              warn "sweep step failed: ${extra[*]}"
-              printf 'failed\t-\t-\t-\t-\t-\t-\t-\t%s\t%s\t%s\t-\t%s\t-\tfailed\t0\n' "$p" "${t/_/-}" "${q/_/-}" "${n/_/-}" >> "$STEPS"
+            if ! sweep_step "$p" "$n" "$z" "$t" "$q" "$ppn"; then
               [ "$FIND_STOP" = 1 ] && { why="a step failed"; break 2; }
               continue
             fi
-            prev_dir=$dir
-            if [ "$REPEATS" -gt 1 ]; then rows=$(run_rows "repeat_id=$SWEEP_ID-s$k_step"); else rows=$(run_rows "$dir"); fi
-            IFS=$'\t' read -r _g ops mibs wa wp ra rp cpu _rest <<< "$rows"     # first group decides
-            v=$(verdict "$SWEEP_TEST" "$wa" "$wp" "$ra" "$rp" "$cpu")
-            m=$ops; [ "$SWEEP_METRIC" = mibs ] && m=$mibs
-            if [ "$v" = ok ]; then
-              if awk -v m="$m" -v b="$best" -v g="$MIN_GAIN" 'BEGIN{ exit !(m > b*(1+g/100)) }'; then flat=0; else flat=$((flat+1)); v=flat; fi
-              awk -v m="$m" -v b="$best" 'BEGIN{ exit !(m > b) }' && best=$m
-            fi
-            # the same total load as the step before (AIO emulation caps THREADS x IODEPTH at AIO_MAX_THREADS):
-            # not a new data point, and no evidence of saturation either
-            load=$(awk -F'\t' 'NR==1 { print $9 * $10 * $11 }' <<< "$rows")
-            [ -n "$prev_load" ] && [ "$load" = "$prev_load" ] && [ "$v" != slo ] && [ "$v" != client ] && v=clamped
-            prev_load=$load
-            first=1
-            # STEPS columns: 1-14 run_rows, 15 verdict, 16 first group of the step, 17-21 run_rows 15-19 (repeats, steady)
-            while IFS= read -r row; do [ -n "$row" ] && printf '%s\t%s\t%s\t%s\n' "$(cut -f1-14 <<< "$row")" "$v" "$first" "$(cut -f15- <<< "$row")" >> "$STEPS"; first=0; done <<< "$rows"
+            cur=$([ "$lvar" = q ] && echo "$q" || echo "$t")
+            case "$v" in ok|flat) ok_val=$cur ;; esac
             if [ "$FIND_STOP" = 1 ]; then
               case "$v" in
-                slo)    why="the latency target was missed ($(slo_text "$SWEEP_TEST"))"; break 2 ;;
+                slo)    why="the latency target was missed ($(slo_text "$SWEEP_TEST"))"; fail_val=$cur; stop=slo; break 2 ;;
                 client) why="the load generators were the limit (a daemon used >= ${CLIENT_CPU_MAX}% of its CPU): add PODS / CPU, not threads"; break 2 ;;
+                net)    why="the client network was the limit (a node moved >= ${NET_MAX_PCT}% of NET_GBPS=${NET_GBPS}): spread the load over more nodes"; break 2 ;;
                 flat)   [ "$flat" -ge 2 ] && { why="no gain of more than ${MIN_GAIN}% in the last 2 steps (saturated)"; break 2; } ;;
                 clamped) why="the load did not grow any more (AIO emulation caps THREADS x IODEPTH at AIO_MAX_THREADS=$AIO_MAX_THREADS per pod): add PODS"; break 2 ;;
               esac
             fi
           done
         done
+        # Refinement (FIND_REFINE steps, test 17): the ladder doubles the load, so the target lies somewhere between
+        # the last step within it and the first one over it. Bisect that interval: the maximum within the target is
+        # then found to a quarter (2 steps) of the gap instead of a factor of 2.
+        if [ "$stop" = slo ] && [ -n "$lvar" ] && [ -n "$ok_val" ] && [ "${FIND_REFINE:-0}" -gt 0 ]; then
+          lo=$ok_val hi=$fail_val r=0
+          while [ $r -lt "$FIND_REFINE" ] && [ $((hi - lo)) -gt 1 ]; do
+            r=$((r + 1)); mid=$(( (lo + hi) / 2 ))
+            log "refine $r/$FIND_REFINE: the target lies between $([ "$lvar" = q ] && echo IODEPTH || echo THREADS) $lo and $hi - trying $mid"
+            if [ "$lvar" = q ]; then REFINING=1 sweep_step "$p" "$n" "$z" "$t" "$mid" "$ppn" || break
+            else REFINING=1 sweep_step "$p" "$n" "$z" "$mid" "$q" "$ppn" || break; fi
+            case "$v" in ok) lo=$mid ;; slo) hi=$mid ;; *) break ;; esac
+          done
+          why="$why; refined between $ok_val and $fail_val: the highest load within the target is $([ "$lvar" = q ] && echo IODEPTH || echo THREADS)=$lo"
+        fi
       done
     done
+  done
   done
   unit="ops/s"; [ "$SWEEP_METRIC" = mibs ] && unit="MiB/s"
   log "sweep results ($SWEEP_ID), test $SWEEP_TEST. Target: $(slo_text "$SWEEP_TEST")"
   {
-    awk -F'\t' 'BEGIN { printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s %6s %-8s  %s\n","pods","nconnect","threads","iodepth","block","dataset","phase","ops/s","MiB/s","rd_avg","rd_p99","wr_avg","wr_p99","cpu%","cov%","steady","verdict" }
-      { v=$15; if (v=="slo") v="over target"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="flat") v="ok (no gain)"; else if (v=="clamped") v="same load (thread cap)"
-        printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s %6s %-8s  %s\n", $9,$13,$10,$11,$12,$14,$1,$2,$3,$6,$7,$4,$5,$8,($17==""?"-":$17),($19==""?"-":$19),v }' "$STEPS"
-    echo "(latencies in ms; cov% = spread between REPEATS runs; steady = the rate was stable during the phase)"
+    awk -F'\t' 'BEGIN { printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s %6s %6s %-8s  %s\n","pods","nconnect","threads","iodepth","block","dataset","phase","ops/s","MiB/s","rd_avg","rd_p99","wr_avg","wr_p99","cpu%","netGb","cov%","steady","verdict" }
+      { v=$15; if (v=="slo") v="over target"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="net") v="NET-LIMITED"; else if (v=="flat") v="ok (no gain)"; else if (v=="clamped") v="same load (thread cap)"
+        printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s %6s %6s %-8s  %s\n", $9,$13,$10,$11,$12,$14,$1,$2,$3,$6,$7,$4,$5,$8,($23==""?"-":$23),($17==""?"-":$17),($19==""?"-":$19),v }' "$STEPS"
+    echo "(latencies in ms; netGb = busiest load generator node, Gbit/s; cov% = spread between REPEATS runs; steady = the rate was stable during the phase)"
     [ -n "$why" ] && echo "stopped: $why"
     awk -F'\t' -v col="$([ "$SWEEP_METRIC" = mibs ] && echo 3 || echo 2)" -v slo="$(has_targets && echo " within target ($(slo_text "$SWEEP_TEST"))")" '
       function lat(a, p) { return (a=="-" && p=="-") ? "" : sprintf(" avg %s / p99 %s ms", a, p) }
@@ -629,6 +682,68 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
             split(l, f, "\t"); r=lat(f[6], f[7]); w=lat(f[4], f[5])
             printf "BEST%s: %s ops/s, %s MiB/s%s%s  ->  PODS=%s THREADS=%s IODEPTH=%s%s (daemon cpu %s%%)\n", slo, f[2], f[3],
               (r==""?"":", read"r), (w==""?"":", write"w), f[9], f[10], f[11], (f[13]=="-"?"":" NCONNECT="f[13]), f[8] }' "$STEPS"
+  } | tee "$RESULTS_DIR/$SWEEP_ID.txt"
+  log "saved to: $RESULTS_DIR/$SWEEP_ID.txt"
+  exit 0
+fi
+
+# ------------------------------------------------- latency curve (19) ---
+# elbencho is a closed loop: every thread sends the next request when the last one is answered. At full load that
+# measures the maximum, but the latency it reports is the latency AT that maximum - and a storage system is run far
+# below it. Test 19 measures the latency at fixed shares of the maximum: first the unlimited run (100 %), then the
+# same load with every thread rate-limited (--limitread / --limitwrite, bytes/s per thread) to CURVE_PCTS % of the
+# measured MiB/s. Below saturation the threads wait between requests, so requests do not queue behind each other and
+# a slow request does not hide the requests that would have been sent meanwhile (coordinated omission).
+# The result is the latency-vs-load curve: flat at low load, then the "knee" where the latency starts to climb.
+if [ "$TEST" = 19 ]; then
+  : "${SWEEP_TEST:=02}"
+  : "${CURVE_PCTS:=10 25 50 75 90}"
+  case "$SWEEP_TEST" in
+    01|03|09) lim=--limitwrite ;;
+    02|04|08|16) lim=--limitread ;;
+    05|06|07) [ "$FAMILY" != s3 ] || die "test 19: the S3 mixes are two coordinated runs - use SWEEP_TEST 01 02 03 04 08 09 16"
+              lim=--limitwrite ;;   # with --rwmixpct the write limit is the limit for read + write
+    *) die "test 19: SWEEP_TEST must be one of 01 02 03 04 05 06 07 08 09 16" ;;
+  esac
+  for x in $CURVE_PCTS; do [ "$x" -ge 1 ] && [ "$x" -le 100 ] 2>/dev/null || die "CURVE_PCTS: whole percents 1..100, got '$x'"; done
+  if [ "$FAMILY" != s3 ] && [ "${IODEPTH:-1}" -gt 1 ] 2>/dev/null; then
+    warn "test 19 with IODEPTH=$IODEPTH: the rate limiter lets a thread send its requests in bursts, and elbencho drops some of them from the latency statistics - for a clean curve use IODEPTH=1 and more THREADS (e.g. THREADS=$(( ${THREADS:-1} * IODEPTH )) IODEPTH=1)"
+  fi
+  SWEEP_ID=curve-$(date +%Y%m%d-%H%M%S)${SWEEP_TAG:+-$SWEEP_TAG}
+  mkdir -p "$RESULTS_DIR"
+  curve_dir() { awk -F, -v id="$SWEEP_ID" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $(h["sweep_id"])==id{d=$(h["run_dir"])} END{print d}' "$RESULTS_DIR/summary.csv" 2>/dev/null; }
+  # pct, then the measured phase rows of that run: ops MiB/s avg p50 p99 p999 (read side for reads / the read half of a mix)
+  curve_row() {
+    awk -F, -v dir="$2" -v pct="$1" -v tgt="$3" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i;next}
+      $(h["run_dir"])==dir && $(h["phase"]) !~ /^(prepare|mkbucket)/ {
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", pct, tgt, $(h["total_iops"]), $(h["mib_s"])+$(h["read_mib_s"]),
+          $(h["lat_avg_us"]), $(h["p50_us"]), $(h["p99_us"]), $(h["p999_us"]), $(h["read_lat_avg_us"]), $(h["read_p99_us"]), $(h["steady"]), $(h["operation"]) }' "$RESULTS_DIR/summary.csv"
+  }
+  OUT="$RESULTS_DIR/$SWEEP_ID.tsv"; : > "$OUT"
+  log "latency curve: test $SWEEP_TEST unlimited first (100 %), then at $CURVE_PCTS % of its MiB/s"
+  "$0" "$PROTO" "$SWEEP_TEST" SWEEP_ID="$SWEEP_ID" REPEATS=1 || die "the unlimited run failed"
+  d=$(curve_dir); [ -n "$d" ] || die "no result of the unlimited run"
+  read -r mib pods thr <<< "$(run_rows "$d" | awk -F'\t' 'NR==1 { print $3, $9, $10 }')"
+  [ "${mib:-0}" -gt 0 ] 2>/dev/null || die "the unlimited run moved no data (MiB/s = '${mib:-}')"
+  curve_row 100 "$d" "$mib" >> "$OUT"
+  for pct in $CURVE_PCTS; do
+    [ "$pct" = 100 ] && continue
+    per=$(( mib * 1048576 * pct / 100 / (pods * thr) )); [ "$per" -ge 1 ] || per=1
+    log "latency curve: ${pct}% = $(( mib * pct / 100 )) MiB/s in total, $per bytes/s per thread ($pods pods x $thr threads)"
+    prev=$d
+    "$0" "$PROTO" "$SWEEP_TEST" SWEEP_ID="$SWEEP_ID" REPEATS=1 EXTRA_ARGS="$EXTRA_ARGS $lim $per" || { warn "the ${pct}% run failed"; continue; }
+    d=$(curve_dir); [ "$d" != "$prev" ] || { warn "the ${pct}% run left no result"; continue; }
+    curve_row "$pct" "$d" "$(( mib * pct / 100 ))" >> "$OUT"
+  done
+  sort -t$'\t' -k1,1n -o "$OUT" "$OUT"
+  {
+    echo "LATENCY CURVE ($SWEEP_ID): $PROTO test $SWEEP_TEST, $pods pods x $thr threads; 100 % = unlimited = $mib MiB/s"
+    printf '%5s %10s %12s %10s %10s %10s %10s %10s %-9s %s\n' load% "target" ops/s MiB/s lat_avg p50 p99 p99.9 steady op
+    awk -F'\t' 'function ms(v) { return (v=="") ? "-" : sprintf("%.2f", v/1000) }
+      { printf "%5s %10s %12s %10.0f %10s %10s %10s %10s %-9s %s\n", $1, $2, $3, $4, ms($5), ms($6), ms($7), ms($8), ($11==""?"-":$11), $12
+        if ($9 != "") printf "%5s %10s %12s %10s %10s %10s %10s %10s %-9s %s\n", "", "", "", "", ms($9), "", ms($10), "", "", "(read half)" }' "$OUT"
+    echo "(target and MiB/s in MiB/s, latencies in ms. The knee - where p99 starts to climb - is the load to plan with, not 100 %)"
+    awk -F'\t' '$1==100 { m=$4 } $1<100 && $3>0 { if ($4 < 0.9*$2) printf "NOTE: at %s%% only %.0f of %s MiB/s were reached: the limit is per thread, and some threads were slower\n", $1, $4, $2 }' "$OUT"
   } | tee "$RESULTS_DIR/$SWEEP_ID.txt"
   log "saved to: $RESULTS_DIR/$SWEEP_ID.txt"
   exit 0
@@ -1048,9 +1163,11 @@ eb_warmup() {
     a+=("$x")
   done
   log "phase '$name': ${WARMUP}s warmup with the same load (not measured)"
-  ctl_run "$(eb_cmd "$name-warmup" 0 "$hv" "${a[@]}")" >> "$RUN_DIR/console.log" 2>&1 || rc=$?
+  # EXTRA_ARGS too: a rate limit (test 19) or another option of the measured phase applies to its warmup as well
+  ctl_run "$(eb_cmd "$name-warmup" 0 "$hv" "${a[@]}") $EXTRA_ARGS" >> "$RUN_DIR/console.log" 2>&1 || rc=$?
   ctl "rm -f $REMOTE_DIR/$name-warmup.csv $REMOTE_DIR/$name-warmup.txt" || true
   [ $rc = 0 ] || { warn "warmup of '$name' failed (exit $rc) - see $RUN_DIR/console.log"; tail -5 "$RUN_DIR/console.log" >&2; }
+  [ $rc = 0 ] && : > "$RUN_DIR/.warm-$name"   # summary.csv warmup_s: only phases that really had a warmup
   return $rc
 }
 eb() {
@@ -1109,7 +1226,8 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     wb=$(printf '%s' "$b" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$nb\.#$REMOTE_DIR/$nb-warmup.#g; s# --livecsv [^ ]+##")
     wpre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' "$REMOTE_DIR" "$na-warmup" "$nb-warmup" "$wa" "$wb" "$PAIR_SH")
     log "phases '$na' + '$nb': ${WARMUP}s warmup with the same load (not measured)"
-    ctl_run "$wpre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" >> "$RUN_DIR/console.log" 2>&1 || warn "warmup of '$na' + '$nb' failed - measuring anyway"
+    if ctl_run "$wpre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" >> "$RUN_DIR/console.log" 2>&1; then : > "$RUN_DIR/.warm-$na"; : > "$RUN_DIR/.warm-$nb"
+    else warn "warmup of '$na' + '$nb' failed - measuring anyway"; fi
     ctl "rm -f $REMOTE_DIR/$na-warmup.* $REMOTE_DIR/$nb-warmup.*" || true
   fi
   for try in 1 2 3; do
@@ -1120,7 +1238,7 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     [ "$try" = 3 ] && break
     delay=$(( 2 * delay + 10 ))
     warn "a run was not ready at the common start (its setup took longer) - both again with ${delay}s lead time"
-    ctl "rm -f $REMOTE_DIR/$na.csv $REMOTE_DIR/$na.txt $REMOTE_DIR/$nb.csv $REMOTE_DIR/$nb.txt"
+    ctl "rm -f $REMOTE_DIR/$na.csv $REMOTE_DIR/$na.txt $REMOTE_DIR/$na.live $REMOTE_DIR/$nb.csv $REMOTE_DIR/$nb.txt $REMOTE_DIR/$nb.live"
   done
   warn "the runs missed their common start 3 times - set START_DELAY=<seconds> (last lead time: ${delay}s)"
   return $rc
@@ -1130,11 +1248,14 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
 # A saturated load generator looks exactly like slow storage: the result stops growing and the measured
 # latency rises. So the CPU time every daemon container used during a measured phase is read from its cgroup
 # counters (v2: cpu.stat, v1: cpuacct.usage) and compared with what the pod may use (CPU request, else the
-# cores of its node). Output per sample: usage_usec throttled_usec now_ns cores
+# cores of its node). The same holds for the network: the bytes every pod sent and received (/proc/net/dev of
+# the pod, all interfaces but lo) are summed per node and compared with NET_GBPS (the node NIC).
+# Output per sample: usage_usec throttled_usec now_ns cores rx_bytes tx_bytes
 CPU_PROBE='u=; t=0; s=/sys/fs/cgroup/cpu.stat
 if grep -q usage_usec $s 2>/dev/null; then u=$(awk "/^usage_usec/{print \$2}" $s); t=$(awk "/^throttled_usec/{print \$2}" $s)
 else for f in /sys/fs/cgroup/cpuacct/cpuacct.usage /sys/fs/cgroup/cpu,cpuacct/cpuacct.usage; do [ -r $f ] && { u=$(($(cat $f)/1000)); break; }; done; fi
-[ -n "$u" ] && echo "$u ${t:-0} $(date +%s%N) $(nproc)"'
+n=$(awk "NR > 2 { sub(/^ */, \"\"); split(\$0, a, /[: ]+/); if (a[1] != \"lo\") { r += a[2]; x += a[10] } } END { printf \"%.0f %.0f\", r, x }" /proc/net/dev 2>/dev/null)
+[ -n "$u" ] && echo "$u ${t:-0} $(date +%s%N) $(nproc) ${n:-- -}"'
 : "${CPU_SAMPLE_PODS:=64}"   # with more pods, the CPU of this many pods (evenly spread) is sampled
 cpu_sample() {   # cpu_sample <outfile> <container>...
   local out=$1 i c n=0 idx; shift
@@ -1150,35 +1271,85 @@ cpu_sample() {   # cpu_sample <outfile> <container>...
   wait
   return 0
 }
+# Node network (the NIC of every node with a daemon), from the kubelet stats API (kubectl get --raw, nodes/proxy).
+# The pod counters above do not see traffic the node kernel makes for the pod: NFS mounts, iSCSI / NVMe-oF / Ceph
+# RBD volumes. The node counters (its default interface) see everything - also traffic of other workloads on the node.
+# Output per node: node epoch_s rx_bytes tx_bytes. No access / no stats: no lines (the pod counters are used then).
+node_net_sample() {   # node_net_sample <outfile> <node>...
+  local out=$1 n; shift
+  : > "$out"
+  for n in "$@"; do
+    { $K get --raw "/api/v1/nodes/$n/proxy/stats/summary" 2>/dev/null | tr -d ' \n' \
+        | awk -v n="$n" '{ i=index($0, "\"pods\":["); if (i) $0=substr($0, 1, i)   # the node part only
+            if (match($0, /"network":\{"time":"[^"]*","name":"[^"]*","rxBytes":[0-9]+,"rxErrors":[0-9]+,"txBytes":[0-9]+/)) {
+              s=substr($0, RSTART, RLENGTH); gsub(/[{}"]/, "", s); split(s, f, ","); sub(/^network:time:/, "", f[1])
+              sub(/rxBytes:/, "", f[3]); sub(/txBytes:/, "", f[5]); print n, f[1], f[3], f[5] } }' \
+        | while read -r node ts rx tx; do e=$(date -u -d "$ts" +%s 2>/dev/null) && echo "$node $e $rx $tx"; done >> "$out"; } &
+  done
+  wait
+  return 0
+}
+daemon_nodes() { $K get pods -l "app.kubernetes.io/instance=$REL" --no-headers -o 'custom-columns=N:.metadata.name,H:.spec.nodeName' 2>/dev/null \
+                 | awk -v f="$FULL-" 'index($1, f) == 1 && substr($1, length(f) + 1) ~ /^[0-9]+$/ { print $2 }' | sort -u; }
 CPU_CONTAINERS=""
 cpu_begin() {   # cpu_begin <container>...
   [ "$CLIENT_CPU" = 1 ] || return 0
   CPU_CONTAINERS="$*"
+  # shellcheck disable=SC2046
+  node_net_sample "$RUN_DIR/.net0" $(daemon_nodes) &
   # shellcheck disable=SC2086
   cpu_sample "$RUN_DIR/.cpu0" $CPU_CONTAINERS
+  wait
 }
-cpu_end() {     # cpu_end <phase>...  -> <phase>.cpu: "avg_cores busiest_cores busiest_pct throttled_pct available_cores"
+# cpu_end <phase>... -> <phase>.cpu:
+#   avg_cores busiest_cores busiest_pct throttled_pct available_cores net_node_gbps net_total_gbps net_pct
+#   net_node_gbps = the busiest node (all its daemons, both directions counted separately: the larger one),
+#   net_pct = that in % of NET_GBPS ("-" without NET_GBPS)
+cpu_end() {
   [ "$CLIENT_CPU" = 1 ] && [ -s "$RUN_DIR/.cpu0" ] || return 0
+  [ -s "$RUN_DIR/.net0" ] && { node_net_sample "$RUN_DIR/.net1" $(awk '{ print $1 }' "$RUN_DIR/.net0") & }
   # shellcheck disable=SC2086
   cpu_sample "$RUN_DIR/.cpu1" $CPU_CONTAINERS
-  local st ph
+  wait
+  local st ph map nn netsrc=pods
+  map=$($K get pods -l "app.kubernetes.io/instance=$REL" --no-headers -o 'custom-columns=N:.metadata.name,H:.spec.nodeName' 2>/dev/null \
+        | awk -v f="$FULL-" 'index($1, f) == 1 { i = substr($1, length(f) + 1); if (i ~ /^[0-9]+$/) printf "%s=%s ", i, $2 }')
   # CPU_SKIP_S: seconds of the window in which the daemons only waited (common start of eb_pair)
-  st=$(awk -v req="$([ -n "$CPU" ] && to_milli "$CPU" || echo 0)" -v skip="${CPU_SKIP_S:-0}" '
-    FNR==NR { u[$1" "$2]=$3; t[$1" "$2]=$4; ns[$1" "$2]=$5; next }
+  st=$(awk -v req="$([ -n "$CPU" ] && to_milli "$CPU" || echo 0)" -v skip="${CPU_SKIP_S:-0}" -v map="$map" -v nic="${NET_GBPS:-}" '
+    BEGIN { n=split(map, m, " "); for (i=1;i<=n;i++) { split(m[i], kv, "="); node[kv[1]]=kv[2] } }
+    FNR==NR { k=$1" "$2; u[k]=$3; t[k]=$4; ns[k]=$5; rx[k]=$7; tx[k]=$8; next }
     ($1" "$2) in u { k=$1" "$2; dt=($5-ns[k])/1e9-skip; if (dt<=0) next
-      cores[$1]+=($3-u[k])/1e6/dt; thr+=($4-t[k])/1e6; wall+=dt; np[$1]=$6; seen=1 }
+      cores[$1]+=($3-u[k])/1e6/dt; thr+=($4-t[k])/1e6; wall+=dt; np[$1]=$6; seen=1
+      # the network belongs to the pod (all its containers share it): count it once per pod, over the full window
+      if (!($1 in netdone) && $7 != "-" && rx[k] != "-") { netdone[$1]=1; w=($5-ns[k])/1e9; if (w>0) {
+        h=(($1 in node) ? node[$1] : "pod" $1); nrx[h]+=($7-rx[k])*8/w/1e9; ntx[h]+=($8-tx[k])*8/w/1e9; netseen=1 } } }
     END { if (!seen) exit
       for (p in cores) { n++; sum+=cores[p]; if (cores[p]>=max) { max=cores[p]; av=(req>0 ? req/1000 : np[p]) } }
-      printf "%.1f %.1f %.0f %.0f %.1f\n", sum/n, max, (av>0 ? 100*max/av : 0), (wall>0 ? 100*thr/wall : 0), av }' "$RUN_DIR/.cpu0" "$RUN_DIR/.cpu1")
-  rm -f "$RUN_DIR/.cpu0" "$RUN_DIR/.cpu1"
+      nm="-"; ntot="-"; npct="-"
+      if (netseen) { nm=0; ntot=0; for (h in nrx) { v=(nrx[h]>ntx[h] ? nrx[h] : ntx[h]); if (v>nm) nm=v; ntot+=nrx[h]+ntx[h] }
+        if (nic+0 > 0) npct=sprintf("%.0f", 100*nm/nic); nm=sprintf("%.2f", nm); ntot=sprintf("%.2f", ntot) }
+      printf "%.1f %.1f %.0f %.0f %.1f %s %s %s\n", sum/n, max, (av>0 ? 100*max/av : 0), (wall>0 ? 100*thr/wall : 0), av, nm, ntot, npct }' "$RUN_DIR/.cpu0" "$RUN_DIR/.cpu1")
+  # node counters (kubelet stats, refreshed every ~10-15 s: the window is that of the two stats samples) replace the
+  # pod counters when both samples of a node exist and are apart: busiest node, all nodes, % of NET_GBPS
+  if [ -s "$RUN_DIR/.net0" ] && [ -s "$RUN_DIR/.net1" ] && [ -n "$st" ]; then
+    nn=$(awk -v nic="${NET_GBPS:-}" 'FNR==NR { e[$1]=$2; rx[$1]=$3; tx[$1]=$4; next }
+      ($1 in e) && $2 > e[$1] { w=$2-e[$1]; r=($3-rx[$1])*8/w/1e9; t=($4-tx[$1])*8/w/1e9; v=(r>t ? r : t); if (v>m) m=v; tot+=r+t; ok=1 }
+      END { if (ok) printf "%.2f %.2f %s\n", m, tot, (nic+0 > 0 ? sprintf("%.0f", 100*m/nic) : "-") }' "$RUN_DIR/.net0" "$RUN_DIR/.net1")
+    [ -n "$nn" ] && { st=$(awk -v nn="$nn" '{ split(nn, a, " "); $6=a[1]; $7=a[2]; $8=a[3]; print }' <<< "$st"); netsrc=nodes; }
+  fi
+  rm -f "$RUN_DIR/.cpu0" "$RUN_DIR/.cpu1" "$RUN_DIR/.net0" "$RUN_DIR/.net1"
   [ -n "$st" ] || return 0
   for ph in "$@"; do echo "$st" > "$RUN_DIR/$ph.cpu"; done
   # shellcheck disable=SC2086
   set -- $st
   log "daemon CPU: average $1 cores per pod, busiest pod $2 of $5 cores ($3%)$([ "$4" -gt 0 ] && echo ", throttled $4% of the time")$(
     [ "$PODS" -gt "$CPU_SAMPLE_PODS" ] && echo " ($CPU_SAMPLE_PODS of $PODS pods sampled)")"
+  [ "$6" != - ] && log "network ($([ "$netsrc" = nodes ] && echo "node NICs, all traffic of the nodes" || echo "daemon pods only - NFS / block volume traffic of the node is not included")): busiest node $6 Gbit/s$([ "$8" != - ] && echo " ($8% of NET_GBPS=$NET_GBPS)"), all $7 Gbit/s$(
+    [ -z "${NET_GBPS:-}" ] && echo " (set NET_GBPS=<node NIC speed> to check the network limit)")"
   if [ "$3" -ge "$CLIENT_CPU_MAX" ]; then
     warn "CLIENT-LIMITED: the busiest daemon used $3% of its CPU. This result measures the load generators, not the storage - add PODS or CPU instead of threads"
+  elif [ "$8" != - ] && [ "$8" -ge "$NET_MAX_PCT" ]; then
+    warn "NET-LIMITED: the busiest node moved $6 Gbit/s = $8% of its NIC (NET_GBPS=$NET_GBPS). This result measures the client network, not the storage - spread the load over more nodes (PODS=auto, SPREAD=required)"
   elif [ "$4" -ge 5 ]; then
     warn "the daemons were CPU-throttled $4% of the time (cpu limit): latencies are inflated - raise CPU or run with CPU_LIMIT=0"
   fi
@@ -1255,7 +1426,9 @@ steady() {
   [ -s "$f" ] || { echo "- - 0 -"; return 0; }
   awk -F, -v cl="$STEADY_COV" -v dl="$STEADY_DRIFT" '
     NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-    $(h["Rank"])=="Total" { v=$(h["IOPS"])+0; if (v==0) v=$(h["Entries/s"])+0; x[++n]=v; if (!($(h["Phase"]) in ph)) { ph[$(h["Phase"])]=1; np++ } }
+    $(h["Rank"])=="Total" { v=$(h["IOPS"])+0; if (v==0) v=$(h["Entries/s"])+0
+      k=$(h["Phase"]) SUBSEP $(h["RuntimeMS"]); if (k!=pk) { pk=k; n++ } x[n]+=v   # rwmix: Write + Read rows of one interval = one sample
+      if (!($(h["Phase"]) in ph)) { ph[$(h["Phase"])]=1; np++ } }
     END { if (np>1) { print "- - " n " -"; exit }   # several operations in one phase (metadata): no single rate
       if (n<8) { printf "- - %d -\n", (n>2?n-2:0); exit }
       m=0; for (i=2;i<n;i++) { y[++m]=x[i]; s+=x[i] } av=s/m
@@ -1278,9 +1451,11 @@ lat_pcts() {
       printf "%s=%s:%s;", o, w, r } }' "$1" 2>/dev/null || true
 }
 
+net_of() { [ -s "$1" ] && awk '{ printf "%s,%s", ($6==""?"":$6), ($8==""?"":$8) }' "$1" || printf ","; }   # <phase>.cpu -> "net_gbps_node,net_pct"
+
 summarize() {
   local f out="$RUN_DIR/summary.txt"
-  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode"
+  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode,net_gbps_node,net_pct"
   if [ -f "$RESULTS_DIR/summary.csv" ] && [ "$(head -1 "$RESULTS_DIR/summary.csv")" != "$hdr" ]; then
     mv "$RESULTS_DIR/summary.csv" "$RESULTS_DIR/summary-old-$RUN_ID.csv"   # older column layout
   fi
@@ -1292,7 +1467,7 @@ summarize() {
       local ph pcts st
       ph=$(basename "$f" .csv); pcts=$(lat_pcts "${f%.csv}.txt"); st=$(steady "$ph")
       awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v meta="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT,$PODS,${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
-          -v tail="${REPEAT_ID:-},$([[ $ph == prepare* ]] && echo 0 || echo "$WARMUP"),$WRITE_MODE" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
+          -v tail="${REPEAT_ID:-},$([ -e "$RUN_DIR/.warm-$ph" ] && echo "$WARMUP" || echo 0),$WRITE_MODE,$(net_of "${f%.csv}.cpu")" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
         BEGIN { n=split(pcts, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) pc[kv[1]]=kv[2]
                 split(st, s, " "); if (s[1]=="-") s[1]=""; if (s[2]=="-") s[2]=""; if (s[4]=="-") s[4]="" }
         NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
@@ -1324,7 +1499,7 @@ summarize() {
       if (t < 0.9*d) printf "NOTE: WRITE_MODE=fresh wrote the whole dataset in %.0f s (of DURATION=%s s): a larger DATASET_SIZE gives a longer, steadier measurement\n", t, d; exit }' "$RUN_DIR/$TNAME.csv" | tee -a "$out"
   fi
   local un
-  un=$(for f in "$RUN_DIR"/*.live; do [ -e "$f" ] || continue; ph=$(basename "$f" .live); set -- $(steady "$ph"); [ "$4" = unsteady ] && echo "$ph (CoV $1%, drift $2%)"; done)
+  un=$(for f in "$RUN_DIR"/*.live; do [ -e "$f" ] || continue; ph=$(basename "$f" .live); set -- $(steady "$ph"); if [ "$4" = unsteady ]; then echo "$ph (CoV $1%, drift $2%)"; fi; done)
   [ -z "$un" ] || { echo "UNSTEADY: the rate changed during: $(echo $un | sed 's/) /), /g'). The number is an average over a moving target:"
                     echo "          longer WARMUP / DURATION, or look at <phase>.live (one row per ${LIVE_INT} ms) for where it moved."; } | tee -a "$out"
   return 0
@@ -1340,10 +1515,11 @@ finish() {
     local g ops mibs wa wp ra rp cpu rest v
     while IFS=$'\t' read -r g ops mibs wa wp ra rp cpu rest; do
       [ -n "$g" ] || continue
-      case "$(verdict "$TEST" "$wa" "$wp" "$ra" "$rp" "$cpu")" in
+      case "$(verdict "$TEST" "$wa" "$wp" "$ra" "$rp" "$cpu" "$(cut -f12 <<< "$rest")")" in
         ok)     v="within the target" ;;
         slo)    v="OVER the target" ;;
         client) v="CLIENT-LIMITED (daemon CPU ${cpu}%): not a storage result" ;;
+        net)    v="NET-LIMITED (the busiest node used NET_MAX_PCT % or more of NET_GBPS): not a storage result" ;;
       esac
       printf 'TARGET %-14s read avg %s / p99 %s ms, write avg %s / p99 %s ms  ->  %s  (%s)\n' "$g" "$ra" "$rp" "$wa" "$wp" "$v" "$(slo_text "$TEST")"
     done <<< "$(run_rows "$RUN_DIR")" | tee -a "$RUN_DIR/summary.txt"

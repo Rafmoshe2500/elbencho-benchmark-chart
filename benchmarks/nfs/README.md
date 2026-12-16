@@ -184,7 +184,9 @@ Defaults: `MODEL_SIZE=16g` in `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="
 
 A pod on every node (`PODS=auto`, `CPU=auto`), `SWEEP_TEST` with a growing load: IODEPTH `1 2 4 … 128` (03/04/07: `1 … 32`) at `THREADS` 16 (8), 5 min per step. It stops when
 the latency target is missed, when two steps gain less than 3%, or when the pods run out of CPU, and prints
-`BEST within target` with the settings of the best step.
+`BEST within target` with the settings of the best step. After a missed target it bisects between the last step
+within it and the first over it (`FIND_REFINE`, 2 more steps). With `NET_GBPS` (Gbit/s of a node NIC) a full client
+NIC stops it too (`NET-LIMITED`).
 
 ```bash
 ./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=01     # max write IOPS
@@ -193,6 +195,29 @@ the latency target is missed, when two steps gain less than 3%, or when the pods
 ./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=04     # max read throughput
 ./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=02 LAT_READ=1/3 DURATION=120     # own target, 2-min steps
 ./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=01 THREADS=32 SWEEP_IODEPTH="8 16 32 64 128 256"     # own ladder
+./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=02 LAT_READ=1/3 FIND_REFINE=3        # 3 bisection steps after the target was missed
+./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=04 NET_GBPS=25                         # stop when a node's NIC (25 Gbit/s) is full
+```
+
+### 19 – Latency at fixed shares of the maximum (latency curve)
+
+`SWEEP_TEST` (default 02) runs unlimited first (= 100 %), then once per `CURVE_PCTS` value (default `10 25 50 75 90`)
+with every thread rate-limited to that share of the measured MiB/s. One table, `results/curve-<time>.txt`:
+avg / p50 / p99 / p99.9 at every load. The load where p99 starts to climb (the knee) is the load to plan with.
+Use `IODEPTH=1` and more `THREADS`: with iodepth > 1 the rate limiter sends requests in bursts and elbencho drops some of them from the latency statistics (the run warns).
+
+```bash
+./benchmarks/nfs/19-latency-curve.sh $N SWEEP_TEST=02 THREADS=32 IODEPTH=1            # 4k random read at 10 25 50 75 90 % of the max
+./benchmarks/nfs/19-latency-curve.sh $N SWEEP_TEST=01 THREADS=32 IODEPTH=1            # 4k random write
+./benchmarks/nfs/19-latency-curve.sh $N SWEEP_TEST=05 THREADS=16 IODEPTH=1 CURVE_PCTS="25 50 75 90 95"   # 70/30 mix
+```
+
+```
+load%     target        ops/s      MiB/s    lat_avg        p50        p99      p99.9 steady    op
+   25         38         9700         38       0.20       0.18       0.45       0.95 ok        READ
+   50         77        19600         77       0.21       0.19       0.52       1.10 ok        READ
+   90        138        35500        138       0.25       0.20       0.95       1.81 ok        READ
+  100        154        39500        154       0.40       0.33       1.28       2.30 ok        READ
 ```
 
 ### 12 – Sweeps: one value at several steps, one table

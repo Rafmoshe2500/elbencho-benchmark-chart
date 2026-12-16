@@ -210,6 +210,47 @@ DETACH=1 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01   # default: sur
 ./benchmarks/s3/03-write-throughput.sh $S WRITE_MODE=fresh DATASET_SIZE=2t   # big enough to last DURATION
 ```
 
+### 14. Latency at the load you will really run (test 19)
+```bash
+# read IOPS: first unlimited (100 %), then every thread rate-limited to 10 25 50 75 90 % of that
+./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=02 PODS=4
+# -> results/curve-<date>.txt:
+#    load%   target   ops/s   MiB/s  lat_avg   p50    p99   p99.9 steady  op
+#       10      154    3950      15     0.21  0.19   0.45    0.90 ok      READ
+#       50      770   19700      77     0.24  0.21   0.60    1.30 ok      READ
+#       90     1386   35400     138     0.31  0.25   1.10    2.20 ok      READ
+#      100     1540   39500     154     0.40  0.33   1.28    2.30 ok      READ
+
+# write throughput, own points on the curve
+./benchmarks/xfs/19-latency-curve.sh $B SWEEP_TEST=03 CURVE_PCTS="20 40 60 80 90 95"
+
+# S3 GET of 4k objects
+./benchmarks/s3/19-latency-curve.sh $S SWEEP_TEST=02 THREADS=32
+```
+
+### 15. Is the client network the limit? (`NET_GBPS`)
+```bash
+# the load generator nodes have 25 Gbit/s NICs: a node above 80 % of that makes the result NET-LIMITED
+./benchmarks/nfs/04-read-throughput.sh $N PODS=auto NET_GBPS=25
+# -> [bench] network (node NICs, all traffic of the nodes): busiest node 21.30 Gbit/s (85% of NET_GBPS=25), all 63.10 Gbit/s
+#    WARNING: NET-LIMITED: ... spread the load over more nodes
+
+# find-max on S3 throughput stops when a node's NIC is full, not when the storage is
+./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=04 NET_GBPS=100 NET_MAX_PCT=70
+```
+
+### 16. Find-max: a finer answer, and how many load generators a node needs
+```bash
+# the ladder doubles the load (IODEPTH 1 2 4 8 ...). After the first step over the target, 2 more steps bisect
+# between the last good and the first bad step (default in test 17): IODEPTH 16 ok, 32 over -> tries 24, then 20 or 28
+./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=02 LAT_READ=1/3
+./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=02 LAT_READ=1/3 FIND_REFINE=3    # one step more (1/8 of the gap)
+./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=02 FIND_REFINE=0                 # plain ladder
+
+# a whole ladder with 1, 2 and 4 daemons on every node: does a node need more than one load generator?
+./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=01 PODS=auto SWEEP_PODS=auto SWEEP_PODS_PER_NODE="1 2 4"
+```
+
 ## The tests
 
 | # | Test | NFS / XFS (files) | Raw block | S3 |
@@ -231,6 +272,8 @@ DETACH=1 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01   # default: sur
 | 16 | Range reads | n/a | n/a | random byte-range GETs (`RANGE_BS`, default `64k:1,1m:2,8m:1`) at random offsets of large objects (`OBJ_SIZE`, 256m). This is the Parquet/ORC pattern of Trino/Spark |
 | 17 | Find max | load ladder on `SWEEP_TEST` (IODEPTH `1 … 128`, throughput `1 … 32`) that stops at the latency target, at saturation, or when the daemons run out of CPU | same | same, with a THREADS ladder (`8 … 256`) |
 | 18 | PUT / GET / DELETE matrix | n/a | n/a | 216 tests in a row: pods `1 4 16 64 256 1024` × threads `1 2 4 8 16 32` × PUT, GET, DELETE × objects of random size, large (1–4 MiB) and small (3–4 KiB), 10 minutes each (`MATRIX_MODE=time`, `DURATION=600`) or every object once (`MATRIX_MODE=count`). One CSV row per test with total and per-request (clat) latency, p50/p90/p99, storage-side latency and client CPU (see [s3/README.md](s3/README.md#18--put--get--delete-matrix-216-tests-one-csv)) |
+
+| 19 | Latency curve | `SWEEP_TEST` (default 02) unlimited, then every thread rate-limited to `CURVE_PCTS` % (`10 25 50 75 90`) of that maximum: avg / p50 / p99 / p99.9 at every load (see "Latency vs. load") | same | same (01 02 03 04 08 09 16; not the mixes) |
 
 `compare.sh` runs any of these on two or more storage systems and prints them side by side.
 
@@ -296,7 +339,7 @@ per thread, the volume size). See "Datasets" below.
 | Key | Default | What it is | What changing it does |
 |---|---|---|---|
 | `WARMUP` | 30 (S3 matrix 18: 0) | seconds of the same load before every timed measured phase, not measured | Gets the storage out of its idle state (empty write cache, cold read cache, idle CPUs, new S3 connections). 0 = off. Longer (120–300) for flash with large write caches |
-| `REPEATS` | 1 | the measured part runs N times (the dataset is prepared once) | Prints median / min / max and the spread (CoV) between the runs. 3 = enough to see whether one number can be trusted. Works for single tests and for every step of 12 / 17 |
+| `REPEATS` | 1 | the measured part runs N times (the dataset is prepared once) | Prints median / min / max and the spread (CoV) between the runs. 3 = enough to see whether one number can be trusted. Works for single tests and for every step of 12 / 17. The deployment stays between the runs (`KEEP=0` removes it once, after the last run); `PREPARE=always` prepares before the first run only |
 | `STEADY_COV` | 10 | % variation of the per-interval rate inside a phase above which it is `unsteady` | Lower = stricter. Also the limit for the spread between `REPEATS` |
 | `STEADY_DRIFT` | 10 | % change between the first and the last third of a phase above which it is `unsteady` | Catches a rate that keeps falling (write cache filling up, garbage collection starting) or rising (cache warming up) |
 | `LIVE_INT` | ~30 samples per phase (1000–5000 ms) | interval of the live line and of the `<phase>.live` time series | Shorter = finer time series (more samples for the steady-state check) |
@@ -311,6 +354,8 @@ per thread, the volume size). See "Datasets" below.
 | `CPU_LIMIT` | 0 | 1 = limit = request (Guaranteed, exclusive cores with the static CPU manager) | 1 avoids noisy neighbours; but CFS throttling then shows up as storage latency (the runner warns) |
 | `MEMORY` | – | memory request = limit per daemon | Needed for S3 throughput: `THREADS × IODEPTH × BS` per pod |
 | `CLIENT_CPU_MAX` | 80 | % of its CPU above which a daemon makes the result `CLIENT-LIMITED` | Lower threshold = stricter: fewer results accepted as storage results |
+| `NET_GBPS` | – | NIC speed of a load generator node, Gbit/s (e.g. `25`) | Unset: the network traffic is shown, not judged. Set: a node above `NET_MAX_PCT` % of it (one direction) makes the result `NET-LIMITED`. Measured on the node NIC (kubelet stats, `kubectl get --raw` needs `nodes/proxy`), so NFS / iSCSI / NVMe-oF traffic of the node counts too; without that permission: the daemon pods only (S3 only) |
+| `NET_MAX_PCT` | 80 | % of `NET_GBPS` above which a node counts as the limit | Lower = stricter. TCP rarely gets more than ~90 % of a link |
 
 ### Deployment and operation
 | Key | Default | What it is | What changing it does |
@@ -355,6 +400,9 @@ These work well as they are; change them only for the reason in the last column.
 | `LAT_THREADS` / `LAT_IODEPTH` | 1 / 1 | load of test 10 | Only to see latency at a little more load; above 1 it is no longer single-request latency |
 | `MIN_GAIN` | 3 | % a step of test 17 must gain over the best so far | Higher = "saturated" sooner, fewer steps |
 | `FIND_STOP` | 1 (test 17), 0 (12) | stop a ladder at over-target / client-limited / 2 flat steps | 0 in test 17 = run the whole ladder anyway |
+| `FIND_REFINE` | 2 (test 17), 0 (12) | extra steps after a ladder missed the latency target: bisect between the last step within it and the first over it | Every step halves the uncertainty (2 = a quarter of the gap). 0 = the plain ladder |
+| `SWEEP_PODS_PER_NODE` | – | with `SWEEP_PODS=auto`: the whole sweep / ladder once per value of daemons per node, e.g. `"1 2 4"` | Shows whether one load generator per node is enough (the result grows with more daemons per node = it was not) |
+| `CURVE_PCTS` | `10 25 50 75 90` | test 19: the loads, in % of the unlimited maximum | More points around the knee, e.g. `"50 70 80 85 90 95"` |
 | `CACHE_FACTOR` / `CACHE_CHECK` | 2 / warn | with `STORAGE_CACHE`: dataset must be ≥ factor × cache | `CACHE_CHECK=fail` stops before deploying, `off` silences it |
 | `LAT` | 1 | latency + percentiles | 0 only for runs where latency does not matter (no target check then) |
 | `CLIENT_CPU` | 1 | measure the daemons' CPU | 0 only if `kubectl exec` into the daemons is not allowed |
@@ -549,6 +597,17 @@ column (busiest daemon, in % of its CPU request, or of the node's cores without 
   a new data point, and it is no sign of saturation either. Add `PODS`.
 - `REPEATS=3` makes every step the median of three runs; the table then has the spread (`cov%`) and the steady-state
   check (`steady`) of every step.
+- **Refinement:** the ladder doubles the load, so the real limit lies somewhere between the last step within the
+  target and the first step over it - up to a factor of 2. After that step, test 17 runs `FIND_REFINE` (2) more
+  steps that bisect the interval (IODEPTH 16 ok, 32 over -> 24 -> 20 or 28). They appear in the table like the
+  other steps, `BEST` considers them, and the `stopped:` line says
+  `refined between 16 and 32: the highest load within the target is IODEPTH=24`.
+- **Network:** with `NET_GBPS` set, a step where a load generator node moved `NET_MAX_PCT` % (80) of its NIC is
+  `NET-LIMITED` and stops the ladder like `CLIENT-LIMITED`. The `netGb` column shows the busiest node's Gbit/s in
+  any case.
+- **Pods per node:** `SWEEP_PODS=auto SWEEP_PODS_PER_NODE="1 2 4"` runs the whole ladder with 1, 2 and 4 daemons
+  on every node. When the best result grows with more daemons per node, one daemon per node was a limit (CPU, a
+  single TCP session, NFS session slots).
 
 S3 datasets are per thread: a run reads only the objects of its own threads. In a read ladder over `THREADS`,
 `SWEEP_S3_DATASET=same` (default) keeps the working set the same at every step: the objects per thread follow
@@ -560,6 +619,46 @@ Give `S3_ENDPOINT` all VIPs / nodes of the storage, comma separated: elbencho sp
 
 `CPU` is the request of the whole pod. S3 and NFS pods run two elbencho containers; the second one gets a share
 only in the tests that use it (S3 mixes, async checkpoints).
+
+## Latency vs. load (test 19)
+
+elbencho is a closed loop: a thread sends its next request when the last one is answered. At full load that gives
+the maximum, but the latency it reports is the latency **at** the maximum, with every request queued behind the
+others. Production runs far below the maximum, and a closed loop also hides slow phases: while one request hangs,
+its thread sends nothing, so the requests that would have waited never get measured (coordinated omission).
+
+`19-latency-curve.sh` measures the latency at fixed shares of the maximum:
+
+1. `SWEEP_TEST` (default 02) runs unlimited: that is 100 %, its MiB/s the reference.
+2. The same test runs again for every `CURVE_PCTS` value (default `10 25 50 75 90`), with every thread limited to
+   its share of that MiB/s (elbencho `--limitread` / `--limitwrite`, bytes/s per thread). The threads now wait
+   between requests, as a real application does, and the latency is that of a storage system at that load.
+3. One table, `results/curve-<time>.txt` (and `.tsv`): target and reached MiB/s, ops/s, avg / p50 / p99 / p99.9,
+   and the steady-state check of every point.
+
+```bash
+./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=02 PODS=4                       # 4k random read
+./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=01 PODS=4                       # 4k random write
+./benchmarks/xfs/19-latency-curve.sh       $B SWEEP_TEST=05 CURVE_PCTS="25 50 75 90 95" # 70/30 mix (limit = read + write)
+./benchmarks/nfs/19-latency-curve.sh       $N SWEEP_TEST=04 THREADS=16 IODEPTH=1         # sequential read
+./benchmarks/s3/19-latency-curve.sh        $S SWEEP_TEST=02 THREADS=32                   # GET 4k
+```
+
+Reading it:
+- **The knee** - the load where p99 starts to climb - is the load to plan with, not 100 %. A system whose p99 is
+  flat up to 90 % has headroom; one whose p99 doubles at 50 % has not.
+- `NOTE: at 25% only 16 of 38 MiB/s were reached`: the limit is per thread, so a thread that is slower than its
+  share cannot catch up with the others. The point is then measured at a lower load than its label says. Usually
+  the storage was unsteady (look at `steady`) - repeat with a longer `DURATION`.
+- The pods, threads and iodepth are the same at every point; only the rate changes. Every point has its own
+  warmup (at its own rate) and its own result folder.
+- **File and block: use `IODEPTH=1` and more `THREADS`.** With iodepth > 1 the rate limiter lets a thread send its
+  requests in bursts, and elbencho itself warns that some requests are then missing from the latency statistics.
+  The run warns about it.
+- S3 mixes (05–07) are two coordinated runs and cannot be limited together; use 01 / 02 / 03 / 04 / 08 / 09 / 16.
+  File and block mixes work: the write limit is the limit for read + write.
+- `REPEATS` does not apply (every point runs once); `compare.sh` with `ITEMS=19` is not supported - run test 19 on
+  each system with `SWEEP_TAG=<name>` and compare the two tables.
 
 ## Dataset vs. storage cache
 
@@ -702,7 +801,7 @@ Each run writes `results/<protocol>/<NN-test>/<timestamp>/`:
 
 - `<phase>.live`: time series of every measured phase, one row per `LIVE_INT` ms (rate, latency, CPU of all
   daemons together). This is where you see a write cache filling up or garbage collection starting
-- `<phase>.cpu`: CPU used by the daemons during the phase
+- `<phase>.cpu`: CPU used by the daemons during the phase, and the network of the busiest node and of all nodes (Gbit/s)
 
 With `REPEATS=N` there is also `results/rep-<date>-<protocol>-<test>.txt`: median, min, max and CoV over the runs.
 
@@ -715,7 +814,8 @@ It includes `nconnect`, iodepth, the elapsed time of the slowest pod, the CPU us
 | `lat_avg_us`, `p50_us`, `p99_us`, `p999_us` (+ `read_*` for the read half of a mix) | latency per IO (S3: per request). Operations without IO (metadata: mkdir, stat, delete) get their latency per file / dir / object |
 | `steady_cov_pct`, `steady_drift_pct`, `steady` | the steady-state check of the phase (see "Measurement quality") |
 | `repeat_id` | the runs of one `REPEATS` series share it |
-| `warmup_s`, `write_mode` | how the phase was run |
+| `warmup_s`, `write_mode` | how the phase was run (`warmup_s` = 0 when the phase had no warmup) |
+| `net_gbps_node`, `net_pct` | the busiest load generator node in Gbit/s, and in % of `NET_GBPS` (empty without it) |
 
 The percentiles are elbencho's histogram buckets (`99%<=5120` = at most 5120 µs), so they are upper bounds with
 a few % resolution, not exact values.
