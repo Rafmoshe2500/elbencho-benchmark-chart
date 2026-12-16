@@ -37,6 +37,7 @@ mkbuckets() {   # always (idempotent, cheap): buckets may have been deleted outs
 # ranks than exist. Sweeps over THREADS / PODS therefore do not rewrite the dataset at every step.
 need_prepare_ranks() {   # need_prepare_ranks <kind> <signature without ranks>
   case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
+  ds_content_ok "$1" || return 0
   local cur; cur=$(ds_get "$1")
   [ "${cur%,ranks=*}" = "$2" ] && [ "${cur##*,ranks=}" -ge $((PODS * THREADS)) ] 2>/dev/null && return 1
   return 0
@@ -301,18 +302,39 @@ post_summary() {
   [ "$TEST" = pgd ] && { matrix_rows; return 0; }
   [ -f "$RUN_DIR/mix-read.csv" ] && [ -f "$RUN_DIR/mix-write.csv" ] || return 0
   awk -F, 'FNR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $0~/^[0-9]/{o=$(h["IOPS [first]"]); m=$(h["MiB/s [first]"]); if(FILENAME~/read/){r+=o;rm+=m}else{w+=o;wm+=m}}
-    END{t=r+w; printf "COMBINED  ops/s read=%d write=%d total=%d  (read share %.1f%%)  MiB/s read=%d write=%d total=%d\n", r,w,t,(t?100*r/t:0),rm,wm,rm+wm}' \
-    "$RUN_DIR/mix-read.csv" "$RUN_DIR/mix-write.csv"
+    END{t=r+w; sh=(t?100*r/t:0); printf "COMBINED  ops/s read=%d write=%d total=%d  (read share %.1f%%)  MiB/s read=%d write=%d total=%d\n", r,w,t,sh,rm,wm,rm+wm
+      # READ_PCT splits the THREADS (readers / writers), not the requests: faster GETs give more than READ_PCT % reads
+      if (t && (sh-want > 5 || want-sh > 5)) printf "NOTE      the request mix is %.0f/%.0f, not the %d/%d thread split: reads and writes have different latencies. For a %d%% request mix set READ_PCT=%d (estimate)\n", sh, 100-sh, want, 100-want, want, (sh>0 && sh<100) ? int(0.5 + 100/(1 + ((100-want)/want)^2 * sh/(100-sh))) : want}' \
+    want="$READ_PCT" "$RUN_DIR/mix-read.csv" "$RUN_DIR/mix-write.csv"
+}
+
+# WRITE_MODE=fresh (tests 01 03 09): every PUT creates a key that never existed. Overwriting a key costs many object
+# stores more (old version / garbage collection, versioning) or less (no new index entry) than a new one, so the
+# two are measured separately. The objects of the run go to their own prefix, are written ONCE (no loop, at most
+# DURATION s) and removed afterwards (not measured; keys that were never written count as deleted).
+s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
+  local p="fresh/$RUN_ID/" rc=0
+  log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s), removed afterwards"
+  eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "$@" --s3objprefix "$p" --timelimit "$DURATION" "$BUCKETS_PATH" || rc=$?
+  log "removing the objects of the fresh run (not measured)"
+  eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
+    || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"
+  ctl "rm -f $REMOTE_DIR/fresh-cleanup.csv $REMOTE_DIR/fresh-cleanup.txt" || true   # not a result
+  return $rc
 }
 
 run_test() {
   [ "$TEST" = pgd ] && { pgd_test; return 0; }   # its own bucket (custom tree mode: one bucket)
   mkbuckets
   case "$TEST" in
-    01|09) eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
+    01|09) if [ "$WRITE_MODE" = fresh ]; then s3_fresh -n 1 -N "${OBJECTS:-1}" -s "$OBJ_SIZE" -b "$OBJ_SIZE"
+           else prepare_iops   # overwrite: every PUT replaces an existing object (the same keys in a loop)
+                eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH"; fi ;;
     02|08) prepare_iops
            eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3fastget -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
-    03)    eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH" ;;
+    03)    if [ "$WRITE_MODE" = fresh ]; then s3_fresh -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS"
+           else prepare_tput
+                eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH"; fi ;;
     04)    prepare_tput
            eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3fastget -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH" ;;
     05|06|07) mix_test ;;
@@ -321,7 +343,7 @@ run_test() {
            # written them all (a slow S3 needs > DURATION for 1000 PUTs), so write them once beforehand.
            local sig="$BUCKETS_PATH,obj=$BS"
            local cur; cur=$(ds_get lat)   # one thread per daemon here, so the marker counts daemons
-           if [ "$PREPARE" = always ] || { [ "$PREPARE" != never ] && ! { [ "${cur%,ranks=*}" = "$sig" ] && [ "${cur##*,ranks=}" -ge "$PODS" ] 2>/dev/null; }; }; then
+           if [ "$PREPARE" = always ] || { [ "$PREPARE" != never ] && ! { ds_content_ok lat && [ "${cur%,ranks=*}" = "$sig" ] && [ "${cur##*,ranks=}" -ge "$PODS" ] 2>/dev/null; }; }; then
              log "preparing $((1000 * PODS)) objects of $BS for the GET phase"
              eb prepare 0 ELBENCHO_HOSTS -w -t 1 -n 1 -N 1000 -s "$BS" -b "$BS" --s3objprefix lat/ "$BUCKETS_PATH"
              ds_set lat "$sig,ranks=$PODS"

@@ -104,7 +104,8 @@ train_test() {
   if [ "$RESTORE" = 1 ] && [ $last -gt 0 ]; then
     log "restore: all pods read checkpoint e$last"
     # shellcheck disable=SC2046
-    eb restore 1 ELBENCHO_HOSTS $(ck_args "$last" | sed 's/^-d -w /-r /; s/^-w /-r /')
+    if [ $S3 = 1 ]; then eb restore 1 ELBENCHO_HOSTS --s3fastget $(ck_args "$last" | sed 's/^-w /-r /')
+    else eb restore 1 ELBENCHO_HOSTS $(ck_args "$last" | sed 's/^-d -w /-r /'); fi
   fi
 }
 
@@ -152,8 +153,11 @@ inference_test() {
         if need_prepare ai-index "s3,$LOOKUP_OBJ_SIZE,$LOOKUP_OBJECTS,$LOOKUP_THREADS"; then
           eb prepare-index 0 ELBENCHO_HOSTS --numhosts 1 -w "${l[@]}" "$AI_BUCKET"; ds_set ai-index "s3,$LOOKUP_OBJ_SIZE,$LOOKUP_OBJECTS,$LOOKUP_THREADS"
         fi
-        log "lookups: every replica GETs $LOOKUP_OBJ_SIZE objects of the shared index"
-        eb lookup 1 ELBENCHO_HOSTS --nosvcshare -r --s3fastget "${l[@]}" --timelimit "$DURATION" --infloop "$AI_BUCKET"
+        # --s3randobj: every GET picks a random object of the index (lookups do not walk the index in order, and
+        # the replicas do not read the same objects in lockstep); --randamount = how much each run may read in total
+        log "lookups: every replica GETs random $LOOKUP_OBJ_SIZE objects of the shared index"
+        eb lookup 1 ELBENCHO_HOSTS --nosvcshare -r --s3randobj --s3fastget "${l[@]}" \
+           --randamount "$(( LOOKUP_OBJECTS * LOOKUP_THREADS * $(to_bytes "$LOOKUP_OBJ_SIZE") * 1000 ))" --timelimit "$DURATION" --infloop "$AI_BUCKET"
       else
         pod_mkdir /data/ai-index
         local isz=$(( $(to_bytes "$INDEX_SIZE") / 4 / 1048576 * 1048576 ))

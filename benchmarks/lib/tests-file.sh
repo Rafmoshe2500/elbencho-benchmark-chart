@@ -39,7 +39,19 @@ run_test() {
   case "$TEST" in
     01|09) prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
     02|08) prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -r --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
-    03)             eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
+    03)    if [ "$WRITE_MODE" = fresh ]; then
+             # new files: the filesystem allocates every block (and a thin volume its backing store) while writing.
+             # The dataset files are removed first (not measured) and written ONCE, at most DURATION s; no loop,
+             # because a second pass would be an overwrite. The read tests prepare the dataset again afterwards.
+             log "WRITE_MODE=fresh: removing the dataset files, then writing them as new files (once, at most ${DURATION}s)"
+             local i n=$PODS; [ "$LAYOUT" = single ] && n=1   # single: one shared volume
+             for i in $(seq 0 $((n - 1))); do $K exec "$FULL-$i" -c elbencho -- sh -c 'rm -f /data/f[0-9]*' & done; wait
+             ds_set dataset "fresh-$RUN_ID"
+             eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" --timelimit "$DURATION" "$PATHS"
+           else
+             prepare   # overwrite: the files exist, the test rewrites them (no allocation)
+             eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS"
+           fi ;;
     04)    prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -r -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
     05|06|07)
            prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w --rwmixpct "$READ_PCT" --rand -b "$BS_MIX" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;

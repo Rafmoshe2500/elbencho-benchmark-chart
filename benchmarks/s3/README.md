@@ -31,6 +31,9 @@ S="S3_ENDPOINT=http://s3-1:9000,http://s3-2:9000 S3_SECRET_NAME=s3-creds"
 | load generators | 2 pods (test 17: one per node) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
 | CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
 | duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
+| warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
+| steady-state check of every phase | unsteady above 10 % CoV or 10 % drift | `STEADY_COV=5 STEADY_DRIFT=5` |
 | dataset | 16g for IOPS tests and mixes, 4t for 03, 04, 16; objects per thread = `DATASET_SIZE / (OBJ_SIZE × PODS × THREADS)` | `DATASET_SIZE=10t`, `OBJ_SIZE=64k` |
 | latency target, avg/p99 ms | read `30/90`, write `30/90` | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
@@ -41,13 +44,15 @@ Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ..
 
 ### 01 – Max write IOPS (PUT)
 
-PUTs of small objects; every thread overwrites its own objects in a loop.  
+PUTs of small objects. Default `WRITE_MODE=overwrite`: the objects are written first, then every thread replaces
+its own objects in a loop. `WRITE_MODE=fresh`: every PUT creates a new key (once, removed afterwards).  
 Defaults: `OBJ_SIZE=4k` `THREADS=32` (32 requests in flight per pod; `IODEPTH` has no effect).
 
 ```bash
 ./benchmarks/s3/01-write-iops.sh $S PODS=4
 ./benchmarks/s3/01-write-iops.sh $S PODS=auto THREADS=64
 ./benchmarks/s3/01-write-iops.sh $S PODS=8 OBJ_SIZE=64k DATASET_SIZE=200g
+./benchmarks/s3/01-write-iops.sh $S PODS=4 WRITE_MODE=fresh DATASET_SIZE=64g   # new keys: index growth, no old versions
 ```
 
 ### 02 – Max read IOPS (GET)
@@ -69,6 +74,7 @@ Defaults: `OBJ_SIZE=256m`, parts `BS=16m`, `THREADS=16` `IODEPTH=1` (parts in fl
 ```bash
 ./benchmarks/s3/03-write-throughput.sh $S PODS=4
 ./benchmarks/s3/03-write-throughput.sh $S PODS=auto OBJ_SIZE=1g BS=32m IODEPTH=4 MEMORY=16Gi
+./benchmarks/s3/03-write-throughput.sh $S PODS=4 WRITE_MODE=fresh DATASET_SIZE=2t   # new keys instead of replacing objects
 ```
 
 ### 04 – Max read throughput

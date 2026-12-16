@@ -27,6 +27,9 @@ N="NFS_SERVER=10.0.0.10 NFS_PATH=/export/bench"
 | load generators | 2 pods (test 17: one per node) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
 | CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
 | duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
+| warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
+| steady-state check of every phase | unsteady above 10 % CoV or 10 % drift | `STEADY_COV=5 STEADY_DRIFT=5` |
 | dataset | 4t (4 TiB) in total; `FILE_SIZE=64g` files; files per pod = `DATASET_SIZE / PODS / 64g` | `DATASET_SIZE=10t`, `FILE_SIZE=16g` |
 | latency target, avg/p99 ms | read `2/5`, write `5/15` (03, 04, 07: × 10) | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
@@ -69,6 +72,7 @@ Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
 ./benchmarks/nfs/03-write-throughput.sh $N PODS=4
 ./benchmarks/nfs/03-write-throughput.sh $N PODS=auto BS=4m
 ./benchmarks/nfs/03-write-throughput.sh $N PODS=4 BLOCKVARPCT=50   # 2:1 compressible data
+./benchmarks/nfs/03-write-throughput.sh $N PODS=4 WRITE_MODE=fresh  # new files (allocation) instead of rewriting the prepared ones
 ```
 
 ### 04 – Max read throughput
@@ -141,12 +145,15 @@ Defaults: `BS=4k`, 1 thread, QD1, 5 min each phase.
 ### 11 – Metadata
 
 Create, stat and delete many empty files and directories (operations/s and latency).  
+The stat runs without the client attribute / lookup cache (`META_NOCACHE=1`: `actimeo=0,lookupcache=none` for
+this test only), so every stat is a server round trip.  
 Defaults: `META_FILES=10000` files per thread, `THREADS=16`; `META_DIRS` = one directory per 1000 files.
 
 ```bash
 ./benchmarks/nfs/11-metadata.sh $N PODS=4
 ./benchmarks/nfs/11-metadata.sh $N PODS=4 META_FILES=10000 META_DIRS=1   # large directories
 ./benchmarks/nfs/11-metadata.sh $N PODS=4 META_FILES=10000 META_DIRS=1000   # many small directories
+./benchmarks/nfs/11-metadata.sh $N PODS=4 META_NOCACHE=0   # with the client cache, as applications see it
 ```
 
 ### 14 – AI training (MLPerf Storage style)

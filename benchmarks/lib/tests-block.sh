@@ -30,12 +30,14 @@ prepare() {
   fi
 }
 
+[ "$WRITE_MODE" = overwrite ] || die "raw-block: WRITE_MODE=fresh does not apply (a device has no allocation the test could start from) - the write tests always overwrite the preconditioned device"
+
 run_test() {
   local io=(-t "$THREADS" --iodepth "$IODEPTH" --direct ${SIZE[@]+"${SIZE[@]}"} $SHARE)
   case "$TEST" in
     01|09) prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
     02|08) prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -r --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
-    03)             eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
+    03)    prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
     04)    prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -r -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
     05|06|07)
            prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w --rwmixpct "$READ_PCT" --rand -b "$BS_MIX" "${io[@]}" "${TIMED[@]}" "$DEV" ;;

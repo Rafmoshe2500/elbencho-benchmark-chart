@@ -32,27 +32,40 @@ to_milli() { awk -v v="$1" 'BEGIN{ if (v ~ /m$/) printf "%d\n", v+0; else printf
 #   9 pods  10 threads  11 iodepth  12 block  13 nconnect  14 dataset
 # A group is a measured phase; the two halves of an S3 mix (mix-read + mix-write) are one group "mix".
 # Reads and writes keep separate latencies, because they have separate targets.
+#   15 ops_cov_pct (spread between repeats, "-" = one run)  16 runs  17 steady (ok | unsteady | -)  18 ops_min  19 ops_max
+# run_rows <run_dir>            one run
+# run_rows repeat_id=<id>       all repeats of a test: median of every value over the runs (CPU: the highest)
 run_rows() {
   [ -f "$RESULTS_DIR/summary.csv" ] || return 0
-  awk -F, -v dir="$1" '
+  local col=run_dir val=$1
+  [[ $1 == repeat_id=* ]] && { col=repeat_id; val=${1#repeat_id=}; }
+  awk -F, -v col="$col" -v val="$val" '
     function mx(a, k, v) { if (v != "" && (!(k in a) || v+0 > a[k]+0)) a[k]=v+0 }
-    function ms(a, k) { return (k in a) ? sprintf("%.2f", a[k]/1000) : "-" }
+    function med(a, g,   n, i, j, t, x) { n=0; for (i=1;i<=nr[g];i++) { k=g SUBSEP i; if (k in a) x[++n]=a[k]+0 }
+      if (!n) return ""; for (i=2;i<=n;i++) { t=x[i]; for (j=i-1;j>=1 && x[j]>t;j--) x[j+1]=x[j]; x[j+1]=t }
+      return (n%2) ? x[(n+1)/2] : (x[n/2]+x[n/2+1])/2 }
+    function ms(v) { return (v=="") ? "-" : sprintf("%.2f", v/1000) }
     NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-    $(h["run_dir"])==dir && $(h["phase"]) !~ /^(prepare|mkbucket)/ {
+    $(h[col])==val && $(h["phase"]) !~ /^(prepare|mkbucket)/ {
       g=$(h["phase"]); mix=(g ~ /^mix-(read|write)$/); if (mix) g="mix"
-      if (!(g in ops)) { order[++n]=g; thr[g]=0 }
-      ops[g]+=$(h["total_iops"]); mib[g]+=$(h["mib_s"])+$(h["read_mib_s"])
+      if (!(g in nr)) { order[++n]=g; nr[g]=0 }
+      d=$(h["run_dir"]); if (!((g, d) in ri)) { ri[g, d]=++nr[g]; if (mix) thr[g]=0 }
+      k=g SUBSEP ri[g, d]
+      ops[k]+=$(h["total_iops"]); mib[k]+=$(h["mib_s"])+$(h["read_mib_s"])
       op=$(h["operation"])
-      if (op ~ /^(READ|STAT|LISTOBJ)/) { mx(ra, g, $(h["lat_avg_us"])); mx(rp, g, $(h["p99_us"])) }
-      else { mx(wa, g, $(h["lat_avg_us"])); mx(wp, g, $(h["p99_us"]))
-             mx(ra, g, $(h["read_lat_avg_us"])); mx(rp, g, $(h["read_p99_us"])) }   # rwmix: read half
+      if (op ~ /^(READ|STAT|LISTOBJ)/) { mx(ra, k, $(h["lat_avg_us"])); mx(rp, k, $(h["p99_us"])) }
+      else { mx(wa, k, $(h["lat_avg_us"])); mx(wp, k, $(h["p99_us"]))
+             mx(ra, k, $(h["read_lat_avg_us"])); mx(rp, k, $(h["read_p99_us"])) }   # rwmix: read half
       c=$(h["client_cpu_pct"]); if (c!="" && c+0>=cpu[g]+0) cpu[g]=c
+      s=$(h["steady"]); if (s=="unsteady") st[g]="unsteady"; else if (s=="ok" && st[g]=="") st[g]="ok"
       thr[g]=(mix ? thr[g]+$(h["threads"]) : $(h["threads"])); qd[g]=$(h["iodepth"]); bs[g]=$(h["block"])
       pods[g]=$(h["pods"]); nc[g]=$(h["nconnect"]); ds[g]=$(h["dataset_gib"])
     }
-    END { for (i=1;i<=n;i++) { g=order[i]
-      printf "%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", g, ops[g], mib[g], ms(wa,g), ms(wp,g), ms(ra,g), ms(rp,g),
-        (cpu[g]==""?"-":cpu[g]), pods[g], thr[g], qd[g], bs[g], (nc[g]==""?"-":nc[g]), (ds[g]==""?"-":ds[g]"G") } }' "$RESULTS_DIR/summary.csv"
+    END { for (i=1;i<=n;i++) { g=order[i]; m=med(ops, g); lo=""; hi=""; sum=0; sq=0
+      for (j=1;j<=nr[g];j++) { v=ops[g SUBSEP j]+0; sum+=v; sq+=v*v; if (lo=="" || v<lo) lo=v; if (hi=="" || v>hi) hi=v }
+      cv="-"; if (nr[g]>1 && sum>0) { av=sum/nr[g]; var=sq/nr[g]-av*av; if (var<0) var=0; cv=sprintf("%.1f", 100*sqrt(var*nr[g]/(nr[g]-1))/av) }
+      printf "%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%.0f\t%.0f\n", g, m, med(mib, g), ms(med(wa,g)), ms(med(wp,g)), ms(med(ra,g)), ms(med(rp,g)),
+        (cpu[g]==""?"-":cpu[g]), pods[g], thr[g], qd[g], bs[g], (nc[g]==""?"-":nc[g]), (ds[g]==""?"-":ds[g]"G"), cv, nr[g], (st[g]==""?"-":st[g]), lo, hi } }' "$RESULTS_DIR/summary.csv"
 }
 # Latency targets of a test in ms: "rd_avg rd_p99 wr_avg wr_p99" ("-" = none), from LAT_READ / LAT_WRITE
 # ("avg/p99", e.g. 2/5; "-/5" = only p99, "2" = only avg, empty = no target). Large-block tests (throughput 03/04
@@ -128,6 +141,14 @@ command -v helm >/dev/null || die "helm not found"
 : "${LIVE:=1}"                 # 1 = live progress lines during the run
 : "${LAT:=1}"                  # 1 = latency + percentiles (p99, p99.9, p99.99)
 : "${EXTRA_ARGS:=}"            # extra elbencho args for the measured phases
+# Measurement quality (see README "Methodology"):
+: "${WARMUP:=}"                # s of unmeasured load before every timed measured phase (same args). Default 30, 0 for test 18
+: "${REPEATS:=1}"              # run the measured part N times: median / min / max / CoV per phase (prepare runs once)
+: "${STEADY_COV:=10}"          # a phase is "unsteady" when the per-interval rate varies more than this % (CoV) ...
+: "${STEADY_DRIFT:=10}"        # ... or the last third differs from the first third by more than this %
+: "${LIVE_INT:=}"              # ms between live samples (console + <phase>.live time series). Default: ~30 samples per phase, 1000-5000
+: "${WRITE_MODE:=overwrite}"   # write tests 01 03 09 (+ s3 01 03): overwrite = rewrite an existing, prepared dataset
+                               # fresh = write data that did not exist before (new files / new object keys, removed afterwards)
 : "${HELM_ARGS:=}"             # extra helm args, e.g. "--set tolerations[0].operator=Exists"
 : "${RESULTS_DIR:=$BENCH_DIR/results}"
 [[ $TEST == 18 || $TEST == pgd ]] && : "${WAIT_TIMEOUT:=30m}"   # the matrix goes up to 1024 pods
@@ -462,6 +483,38 @@ if [ "$TEST" = 18 ]; then
   exit 0
 fi
 : "${DURATION:=300}"           # seconds per timed phase (5 min: past write caches, steadier numbers)
+[[ $TEST == 18 || $TEST == pgd ]] && : "${WARMUP:=0}"
+: "${WARMUP:=30}"
+case "$WRITE_MODE" in overwrite|fresh) ;; *) die "WRITE_MODE must be overwrite or fresh, got '$WRITE_MODE'" ;; esac
+for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/null || die "$v must be a whole number >= 0, got '${!v}'"; done
+[ "$REPEATS" -ge 1 ] || die "REPEATS must be >= 1"
+if [ -z "$LIVE_INT" ]; then
+  LIVE_INT=$(( DURATION * 1000 / 30 )); [ "$LIVE_INT" -ge 1000 ] || LIVE_INT=1000; [ "$LIVE_INT" -le 5000 ] || LIVE_INT=5000
+fi
+
+# ------------------------------------------------------------- repeats ---
+# REPEATS=N (tests 01-11, 16): the whole test runs N times (the dataset is prepared once, the markers skip it
+# afterwards). Every run is a normal run with its own folder; they share REPEAT_ID. The spread between the runs
+# (CoV) says how far a single number can be trusted. Sweeps (12/17) pass REPEATS to every step.
+if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && [[ $TEST =~ ^(0[1-9]|1[0-16])$ ]]; then
+  : "${REPEAT_ID:=rep-$(date +%Y%m%d-%H%M%S)-$PROTO-$TEST}"; export REPEAT_ID
+  mkdir -p "$RESULTS_DIR"; rfail=0
+  for i in $(seq 1 "$REPEATS"); do
+    log "repeat $i of $REPEATS ($REPEAT_ID)"
+    REPEAT_IDX=$i "$0" "$PROTO" "$TEST" || { rfail=$((rfail + 1)); warn "repeat $i failed"; }
+  done
+  {
+    echo "REPEATS: $PROTO test $TEST, $REPEATS runs ($REPEAT_ID)$([ "$rfail" = 0 ] || echo ", $rfail failed")"
+    printf '%-14s %5s %12s %12s %12s %7s %10s %8s %8s %8s %8s %-9s\n' phase runs "ops/s(med)" min max "cov%" "MiB/s(med)" rd_avg rd_p99 wr_avg wr_p99 steady
+    run_rows "repeat_id=$REPEAT_ID" | awk -F'\t' '{ printf "%-14s %5s %12s %12s %12s %7s %10s %8s %8s %8s %8s %-9s\n", $1, $16, $2, $18, $19, $15, $3, $6, $7, $4, $5, $17
+      if ($15 != "-" && $15+0 > cv+0) cv = $15 }
+      END { if (cv+0 > lim+0) printf "WARNING: the runs differ by up to %s%% (CoV) - more than %s%%: one run is not a reliable number here (longer DURATION / WARMUP, check noisy neighbours)\n", cv, lim }' lim="$STEADY_COV"
+    echo "(median of the runs; latencies in ms; cov% = standard deviation / mean of ops/s between the runs)"
+  } | tee "$RESULTS_DIR/$REPEAT_ID.txt"
+  log "saved to: $RESULTS_DIR/$REPEAT_ID.txt"
+  [ "$rfail" = 0 ] || exit 1
+  exit 0
+fi
 
 # ------------------------------------------------------- sweeps (12, 17) ---
 # 12: sweep over pods / threads / iodepth / nconnect / dataset size (any combination, every step runs),
@@ -495,21 +548,29 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
     DATASET_PODS=$(printf '%s\n' $SWEEP_PODS | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
     [ -n "$DATASET_PODS" ] && [ "$(printf '%s\n' $SWEEP_PODS | sort -u | wc -l)" -gt 1 ] && export DATASET_PODS || DATASET_PODS=""
   fi
-  # S3 read tests: prepare once, for the highest thread count of the ladder (fewer threads read a part of it)
-  if [ "$FAMILY" = s3 ] && [ -n "$SWEEP_THREADS" ] && [[ $SWEEP_TEST =~ ^(02|04|08|16)$ ]]; then
+  # S3 read tests over a THREADS ladder. elbencho names objects per thread, so a run reads only the objects of its
+  # own threads. SWEEP_S3_DATASET:
+  #   same   (default) every step reads the whole DATASET_SIZE: the objects per thread follow THREADS, and a step
+  #          with another thread count writes the dataset again. Fair: every step has the same working set.
+  #   subset write once for the highest step; a step with fewer threads reads only its part (THREADS/max of it).
+  #          Faster, but the small steps run on a smaller, cache-friendlier working set (the dataset column shows it).
+  : "${SWEEP_S3_DATASET:=same}"
+  case "$SWEEP_S3_DATASET" in same|subset) ;; *) die "SWEEP_S3_DATASET must be same or subset" ;; esac
+  if [ "$FAMILY" = s3 ] && [ -n "$SWEEP_THREADS" ] && [[ $SWEEP_TEST =~ ^(02|04|08|16)$ ]] && [ "$SWEEP_S3_DATASET" = subset ]; then
     PREP_MIN_THREADS=$(printf '%s\n' $SWEEP_THREADS | sort -n | tail -1); export PREP_MIN_THREADS
   fi
   mkdir -p "$RESULTS_DIR"
   STEPS="$RESULTS_DIR/$SWEEP_ID.tsv"; : > "$STEPS"
   last_dir() { [ -f "$RESULTS_DIR/summary.csv" ] && awk -F, -v id="$SWEEP_ID" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $(h["sweep_id"])==id{d=$(h["run_dir"])} END{print d}' "$RESULTS_DIR/summary.csv"; }
-  prev_dir=""; why=""
+  prev_dir=""; why=""; k_step=0
   for p in $SWEEP_PODS; do
     for n in ${SWEEP_NCONNECT:-_}; do
       for z in ${SWEEP_DATASET_SIZE:-_}; do
-        best=0; flat=0
+        best=0; flat=0; prev_load=""
         for t in ${SWEEP_THREADS:-_}; do
           for q in ${SWEEP_IODEPTH:-_}; do
-            extra=(PODS="$p" SWEEP_ID="$SWEEP_ID")
+            k_step=$((k_step + 1)); extra=(PODS="$p" SWEEP_ID="$SWEEP_ID")
+            [ "$REPEATS" -gt 1 ] && extra+=(REPEAT_ID="$SWEEP_ID-s$k_step")
             [ "$n" != _ ] && extra+=(NCONNECT="$n")
             [ "$t" != _ ] && extra+=(THREADS="$t")
             [ "$q" != _ ] && extra+=(IODEPTH="$q")
@@ -524,7 +585,7 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
               continue
             fi
             prev_dir=$dir
-            rows=$(run_rows "$dir")
+            if [ "$REPEATS" -gt 1 ]; then rows=$(run_rows "repeat_id=$SWEEP_ID-s$k_step"); else rows=$(run_rows "$dir"); fi
             IFS=$'\t' read -r _g ops mibs wa wp ra rp cpu _rest <<< "$rows"     # first group decides
             v=$(verdict "$SWEEP_TEST" "$wa" "$wp" "$ra" "$rp" "$cpu")
             m=$ops; [ "$SWEEP_METRIC" = mibs ] && m=$mibs
@@ -532,13 +593,20 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
               if awk -v m="$m" -v b="$best" -v g="$MIN_GAIN" 'BEGIN{ exit !(m > b*(1+g/100)) }'; then flat=0; else flat=$((flat+1)); v=flat; fi
               awk -v m="$m" -v b="$best" 'BEGIN{ exit !(m > b) }' && best=$m
             fi
+            # the same total load as the step before (AIO emulation caps THREADS x IODEPTH at AIO_MAX_THREADS):
+            # not a new data point, and no evidence of saturation either
+            load=$(awk -F'\t' 'NR==1 { print $9 * $10 * $11 }' <<< "$rows")
+            [ -n "$prev_load" ] && [ "$load" = "$prev_load" ] && [ "$v" != slo ] && [ "$v" != client ] && v=clamped
+            prev_load=$load
             first=1
-            while IFS= read -r row; do [ -n "$row" ] && printf '%s\t%s\t%s\n' "$row" "$v" "$first" >> "$STEPS"; first=0; done <<< "$rows"
+            # STEPS columns: 1-14 run_rows, 15 verdict, 16 first group of the step, 17-21 run_rows 15-19 (repeats, steady)
+            while IFS= read -r row; do [ -n "$row" ] && printf '%s\t%s\t%s\t%s\n' "$(cut -f1-14 <<< "$row")" "$v" "$first" "$(cut -f15- <<< "$row")" >> "$STEPS"; first=0; done <<< "$rows"
             if [ "$FIND_STOP" = 1 ]; then
               case "$v" in
                 slo)    why="the latency target was missed ($(slo_text "$SWEEP_TEST"))"; break 2 ;;
                 client) why="the load generators were the limit (a daemon used >= ${CLIENT_CPU_MAX}% of its CPU): add PODS / CPU, not threads"; break 2 ;;
                 flat)   [ "$flat" -ge 2 ] && { why="no gain of more than ${MIN_GAIN}% in the last 2 steps (saturated)"; break 2; } ;;
+                clamped) why="the load did not grow any more (AIO emulation caps THREADS x IODEPTH at AIO_MAX_THREADS=$AIO_MAX_THREADS per pod): add PODS"; break 2 ;;
               esac
             fi
           done
@@ -549,10 +617,10 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
   unit="ops/s"; [ "$SWEEP_METRIC" = mibs ] && unit="MiB/s"
   log "sweep results ($SWEEP_ID), test $SWEEP_TEST. Target: $(slo_text "$SWEEP_TEST")"
   {
-    awk -F'\t' 'BEGIN { printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s  %s\n","pods","nconnect","threads","iodepth","block","dataset","phase","ops/s","MiB/s","rd_avg","rd_p99","wr_avg","wr_p99","cpu%","verdict" }
-      { v=$15; if (v=="slo") v="over target"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="flat") v="ok (no gain)"
-        printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s  %s\n", $9,$13,$10,$11,$12,$14,$1,$2,$3,$6,$7,$4,$5,$8,v }' "$STEPS"
-    echo "(latencies in ms)"
+    awk -F'\t' 'BEGIN { printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s %6s %-8s  %s\n","pods","nconnect","threads","iodepth","block","dataset","phase","ops/s","MiB/s","rd_avg","rd_p99","wr_avg","wr_p99","cpu%","cov%","steady","verdict" }
+      { v=$15; if (v=="slo") v="over target"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="flat") v="ok (no gain)"; else if (v=="clamped") v="same load (thread cap)"
+        printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s %6s %-8s  %s\n", $9,$13,$10,$11,$12,$14,$1,$2,$3,$6,$7,$4,$5,$8,($17==""?"-":$17),($19==""?"-":$19),v }' "$STEPS"
+    echo "(latencies in ms; cov% = spread between REPEATS runs; steady = the rate was stable during the phase)"
     [ -n "$why" ] && echo "stopped: $why"
     awk -F'\t' -v col="$([ "$SWEEP_METRIC" = mibs ] && echo 3 || echo 2)" -v slo="$(has_targets && echo " within target ($(slo_text "$SWEEP_TEST"))")" '
       function lat(a, p) { return (a=="-" && p=="-") ? "" : sprintf(" avg %s / p99 %s ms", a, p) }
@@ -578,6 +646,10 @@ REMOTE_DIR="/tmp/eb/$RUN_ID"
 mkdir -p "$RUN_DIR"
 : > "$RUN_DIR/console.log"
 K="kubectl -n $NAMESPACE"
+# Git Bash (Windows) rewrites arguments that look like POSIX paths ("/data" -> "C:/Program Files/Git/data") before it
+# starts kubectl.exe, which breaks "kubectl exec ... /data". $K never gets a local path, so conversion is off for it
+# (helm keeps it: it does get local paths). No effect on Linux / macOS / WSL.
+[ -n "${MSYSTEM:-}" ] && K="env MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* $K"
 INSTANCES=1; { [ "$FAMILY" = s3 ] || [ "$PROTO" = nfs ]; } && INSTANCES=2
 # tests that load both service instances of a pod at the same time (S3 mixes, async checkpoints)
 BOTH_ACTIVE=0
@@ -703,6 +775,7 @@ size_dataset
 # IOPS tests: how long the measured IO needs to go once through the dataset (IOPS_COVER_MIN wanted)
 cover_check() {
   case "$TEST" in 01|02|05|06|08|09) ;; *) return 0 ;; esac
+  [ "$WRITE_MODE" = fresh ] && [[ $TEST == 01 || $TEST == 09 ]] && return 0   # fresh: every object once
   [ "${DATASET_BYTES:-0}" -gt 0 ] || return 0
   local row; row=$(run_rows "$RUN_DIR" | head -1)
   [ -n "$row" ] || return 0
@@ -722,7 +795,8 @@ case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be prefer
            MIX_OBJECTS META_DIRS META_FILES EXTRA_ARGS SPREAD CPU CPU_LIMIT MEMORY \
            PODS_PER_NODE TOLERATE_ALL NODE_SELECTOR LAT_READ LAT_WRITE TPUT_LAT_FACTOR DATASET_SIZE IOPS_COVER_MIN \
            DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY \
-           OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL; do
+           OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL \
+           WARMUP REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE; do
     [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
   done
 } > "$RUN_DIR/params.env"
@@ -934,13 +1008,19 @@ if [ "$FAMILY" = s3 ]; then
   S3_AUTH='--s3endpoints "$AWS_ENDPOINT_URL" --s3key "$AWS_ACCESS_KEY_ID" --s3secret "$AWS_SECRET_ACCESS_KEY"'
   [ -n "${S3_REGION:-}" ] && S3_AUTH="$S3_AUTH --s3region \"\$AWS_REGION\""
 fi
-LIVE_FLAGS="--nolive"; [ "$LIVE" = 1 ] && LIVE_FLAGS="--live1n --liveint 5000"
+LIVE_FLAGS="--nolive"; [ "$LIVE" = 1 ] && LIVE_FLAGS="--live1n"
 LAT_FLAGS=""; [ "$LAT" = 1 ] && LAT_FLAGS="--lat --latpercent --latpercent9s 2"
 
 # eb <phase-name> <measured:0|1> <hosts-var> <elbencho args...>
+# Measured phases also write a time series (<phase>.live: one aggregate row per LIVE_INT ms) for the steady-state
+# check, and with several daemons the slowest / fastest daemon (--svcminmax) to make stragglers visible.
 eb_cmd() {
   local name=$1 measured=$2 hv=$3; shift 3
-  local extra=""; [ "$measured" = 1 ] && extra="$LAT_FLAGS $EXTRA_ARGS"
+  local extra="--liveint $LIVE_INT"
+  if [ "$measured" = 1 ]; then
+    extra="$extra $LAT_FLAGS --livecsv $REMOTE_DIR/$name.live $EXTRA_ARGS"
+    [ "$PODS" -gt 1 ] 2>/dev/null && extra="$extra --svcminmax"
+  fi
   # data content of every write (prepare included): compressible/dedupable when BLOCKVARPCT < 100
   if [ -n "$BLOCKVARPCT" ] && [[ " $* " == *" -w "* ]]; then extra="$extra --blockvarpct $BLOCKVARPCT"; fi
   printf 'elbencho %s --hosts "$%s" %s --label %q --csvfile %s/%s.csv --resfile %s/%s.txt %s %s' \
@@ -954,10 +1034,30 @@ eb_show() {
   local c=$1 s3='$ELBENCHO_S3'
   [ -n "$S3_AUTH" ] && c=${c/"$S3_AUTH"/$s3}
   c=${c/" $LIVE_FLAGS "/ }
-  printf '%s\n' "$c" | sed -E 's/ --(label|csvfile|resfile) [^ ]+//g; s/ +/ /g; s/ $//'
+  printf '%s\n' "$c" | sed -E 's/ --(label|csvfile|resfile|livecsv|liveint) [^ ]+//g; s/ --svcminmax//; s/ +/ /g; s/ $//'
+}
+# WARMUP: before a timed measured phase (--timelimit + --infloop), the same command runs WARMUP s unmeasured.
+# The storage leaves its idle state (empty write cache, cold read cache, sleeping CPUs, a cold S3 connection pool)
+# and the measured phase starts at full load. Its results are discarded.
+eb_warmup() {
+  local name=$1 hv=$3 x skip=0 rc=0; shift 3
+  local a=()
+  for x in "$@"; do
+    if [ $skip = 1 ]; then a+=("$WARMUP"); skip=0; continue; fi
+    [ "$x" = --timelimit ] && skip=1
+    a+=("$x")
+  done
+  log "phase '$name': ${WARMUP}s warmup with the same load (not measured)"
+  ctl_run "$(eb_cmd "$name-warmup" 0 "$hv" "${a[@]}")" >> "$RUN_DIR/console.log" 2>&1 || rc=$?
+  ctl "rm -f $REMOTE_DIR/$name-warmup.csv $REMOTE_DIR/$name-warmup.txt" || true
+  [ $rc = 0 ] || { warn "warmup of '$name' failed (exit $rc) - see $RUN_DIR/console.log"; tail -5 "$RUN_DIR/console.log" >&2; }
+  return $rc
 }
 eb() {
   local name=$1 rc=0
+  if [ "$2" = 1 ] && [ "$WARMUP" -gt 0 ] && [[ " $* " == *" --timelimit "* && " $* " == *" --infloop "* ]]; then
+    eb_warmup "$@" || return $?
+  fi
   log "phase '$name': $(eb_show "$(eb_cmd "$@")")"
   [ "$2" = 1 ] && cpu_begin elbencho
   ctl_run "$(eb_cmd "$@")" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
@@ -1003,6 +1103,15 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     log "setup of both runs ($what) takes ${setup:-?}s -> common start in ${delay}s"
   fi
   case "$delay" in ''|*[!0-9]*) die "START_DELAY must be auto or a number of seconds" ;; esac
+  if [ "$WARMUP" -gt 0 ] && [[ $a == *" --timelimit "* ]]; then   # both runs together, WARMUP s, results discarded
+    local wa wb wpre
+    wa=$(printf '%s' "$a" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$na\.#$REMOTE_DIR/$na-warmup.#g; s# --livecsv [^ ]+##")
+    wb=$(printf '%s' "$b" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$nb\.#$REMOTE_DIR/$nb-warmup.#g; s# --livecsv [^ ]+##")
+    wpre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' "$REMOTE_DIR" "$na-warmup" "$nb-warmup" "$wa" "$wb" "$PAIR_SH")
+    log "phases '$na' + '$nb': ${WARMUP}s warmup with the same load (not measured)"
+    ctl_run "$wpre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" >> "$RUN_DIR/console.log" 2>&1 || warn "warmup of '$na' + '$nb' failed - measuring anyway"
+    ctl "rm -f $REMOTE_DIR/$na-warmup.* $REMOTE_DIR/$nb-warmup.*" || true
+  fi
   for try in 1 2 3; do
     rc=0
     cpu_begin elbencho elbencho-2
@@ -1109,20 +1218,25 @@ ctl_run() {
 }
 fetch() { # copy result files of this run from the controller
   local f
-  for f in $(ctl "ls -tr $REMOTE_DIR 2>/dev/null" || true); do   # oldest first -> phase order kept
+  for f in $(ctl "ls -tr $REMOTE_DIR 2>/dev/null | grep -v '^job-'" || true); do   # oldest first -> phase order kept; job-* = ctl_run bookkeeping
     ctl "cat $REMOTE_DIR/$f" > "$RUN_DIR/$f"; sleep 0.01
   done
 }
 
 # ------------------------------------------------------- dataset markers ----
 ds_get() { $K get "statefulset/$FULL" -o go-template="{{index .metadata.annotations \"elbencho-bench/$1\"}}" 2>/dev/null | sed 's/<no value>//'; }
-ds_set() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" >/dev/null; }
+# The data content (BLOCKVARPCT: compressible / dedupable) is part of every dataset: a second marker per kind
+# ("<kind>-content") records it, so that changing BLOCKVARPCT writes the dataset again.
+ds_set() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" "elbencho-bench/$1-content=bvp${BLOCKVARPCT:-100}" >/dev/null; }
+ds_content_ok() { [ "$(ds_get "$1-content")" = "bvp${BLOCKVARPCT:-100}" ] || { [ -z "$(ds_get "$1-content")" ] && [ "${BLOCKVARPCT:-100}" = 100 ]; }; }
 need_prepare() { # kind signature
   case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
+  ds_content_ok "$1" || return 0
   [ "$(ds_get "$1")" != "$2" ]
 }
 need_prepare_pods() { # kind signature-without-pods: the marker is "<signature>,pods=N" (N daemons have the data)
   case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
+  ds_content_ok "$1" || return 0
   local cur; cur=$(ds_get "$1")
   [ "${cur%,pods=*}" = "$2" ] || return 0
   [ "$LAYOUT" = single ] && return 1
@@ -1131,25 +1245,56 @@ need_prepare_pods() { # kind signature-without-pods: the marker is "<signature>,
 }
 
 # ---------------------------------------------------------------- summary ---
+# steady <phase>: from the live time series (<phase>.live, one aggregate row per LIVE_INT): "cov drift samples state"
+#   cov   = standard deviation / mean of the per-interval rate (IOPS, or entries/s for metadata), in %
+#   drift = (mean of the last third - mean of the first third) / mean, in % (negative = the rate fell)
+#   state = ok | unsteady (cov > STEADY_COV or |drift| > STEADY_DRIFT) | - (fewer than 6 samples)
+# The first and the last sample are partial intervals and left out.
+steady() {
+  local f="$RUN_DIR/$1.live"
+  [ -s "$f" ] || { echo "- - 0 -"; return 0; }
+  awk -F, -v cl="$STEADY_COV" -v dl="$STEADY_DRIFT" '
+    NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
+    $(h["Rank"])=="Total" { v=$(h["IOPS"])+0; if (v==0) v=$(h["Entries/s"])+0; x[++n]=v; if (!($(h["Phase"]) in ph)) { ph[$(h["Phase"])]=1; np++ } }
+    END { if (np>1) { print "- - " n " -"; exit }   # several operations in one phase (metadata): no single rate
+      if (n<8) { printf "- - %d -\n", (n>2?n-2:0); exit }
+      m=0; for (i=2;i<n;i++) { y[++m]=x[i]; s+=x[i] } av=s/m
+      if (av<=0) { print "- - " m " -"; exit }
+      for (i=1;i<=m;i++) q+=(y[i]-av)^2; cv=100*sqrt(q/(m-1))/av
+      t=int(m/3); for (i=1;i<=t;i++) { a+=y[i]; b+=y[m-t+i] } dr=100*(b-a)/t/av
+      printf "%.1f %.1f %d %s\n", cv, dr, m, ((cv>cl || dr>dl || -dr>dl) ? "unsteady" : "ok") }' "$f"
+}
+
+# latency percentiles per operation from the human readable result file (<phase>.txt):
+#   "OP=w50:w99:w999:r50:r99:r999;" - IO latency (per block / S3 request); operations without IO (metadata:
+#   mkdir, stat, delete...) get their entry latency (per file / dir / object) instead
+lat_pcts() {
+  awk 'function p(s, q,   r) { r=" " q "%(<=|>)[0-9]+"; if (!match(s, r)) return ""; s=substr(s, RSTART, RLENGTH); sub(/.*(<=|>)/, "", s); return s }
+    function put(k, s) { v[k]=p(s, "50") ":" p(s, "99") ":" p(s, "99.9") }
+    /^[A-Z]/ { op=$1; if (!(op in seen)) { seen[op]=1; ops[++n]=op } }
+    /lat % us/ { io=($0 ~ /IO /); rd=($0 ~ / rd /); k=op SUBSEP (io ? "io" : "ent") SUBSEP (rd ? "r" : "w"); put(k, $0) }
+    END { for (i=1;i<=n;i++) { o=ops[i]; t=((o SUBSEP "io" SUBSEP "w") in v || (o SUBSEP "io" SUBSEP "r") in v) ? "io" : "ent"
+      w=v[o SUBSEP t SUBSEP "w"]; r=v[o SUBSEP t SUBSEP "r"]; if (w=="") w="::"; if (r=="") r="::"
+      printf "%s=%s:%s;", o, w, r } }' "$1" 2>/dev/null || true
+}
+
 summarize() {
   local f out="$RUN_DIR/summary.txt"
-  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct"
+  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode"
   if [ -f "$RESULTS_DIR/summary.csv" ] && [ "$(head -1 "$RESULTS_DIR/summary.csv")" != "$hdr" ]; then
     mv "$RESULTS_DIR/summary.csv" "$RESULTS_DIR/summary-old-$RUN_ID.csv"   # older column layout
   fi
   [ -f "$RESULTS_DIR/summary.csv" ] || echo "$hdr" > "$RESULTS_DIR/summary.csv"
   {
-    printf '%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s\n' PHASE OP IOPS RD-IOPS TOTAL-IOPS MiB/s RD-MiB/s LAT-us RD-LAT-us CPU%
+    printf '%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s\n' PHASE OP IOPS RD-IOPS TOTAL-IOPS MiB/s RD-MiB/s LAT-us RD-LAT-us CPU% COV% DRIFT%
     for f in $(ls -tr "$RUN_DIR"/*.csv 2>/dev/null); do
       [ -e "$f" ] || continue
-      # p99 per operation from the human readable result file: "OP w_p99 r_p99"
-      local p99s
-      p99s=$(awk '/^[A-Z]/{op=$1}
-        /IO (wr )?lat % us/ { if (match($0, / 99%<=[0-9]+/)) w[op]=substr($0,RSTART+6,RLENGTH-6) }
-        /IO rd lat % us/    { if (match($0, / 99%<=[0-9]+/)) r[op]=substr($0,RSTART+6,RLENGTH-6) }
-        END { for (o in w) printf "%s=%s:%s;", o, w[o], r[o] }' "${f%.csv}.txt" 2>/dev/null || true)
-      awk -F, -v phase="$(basename "$f" .csv)" -v sum="$RESULTS_DIR/summary.csv" -v meta="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT,$PODS,${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v p99s="$p99s" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
-        BEGIN { n=split(p99s, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) { split(kv[2], wr, ":"); pw[kv[1]]=wr[1]; pr[kv[1]]=wr[2] } }
+      local ph pcts st
+      ph=$(basename "$f" .csv); pcts=$(lat_pcts "${f%.csv}.txt"); st=$(steady "$ph")
+      awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v meta="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT,$PODS,${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
+          -v tail="${REPEAT_ID:-},$([[ $ph == prepare* ]] && echo 0 || echo "$WARMUP"),$WRITE_MODE" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
+        BEGIN { n=split(pcts, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) pc[kv[1]]=kv[2]
+                split(st, s, " "); if (s[1]=="-") s[1]=""; if (s[2]=="-") s[2]=""; if (s[4]=="-") s[4]="" }
         NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
         # [first] = all workers still running (stonewall). If that phase was too short to measure
         # (0 ms, elbencho prints a 1234567 placeholder) fall back to the [last] values.
@@ -1157,20 +1302,31 @@ summarize() {
         $0 ~ /^[0-9]/ {
           fb=0; if ($(h["time ms [first]"])+0 == 0) fb=1
           op=g("operation"); iops=g("IOPS [first]"); if (iops=="") iops=g("entries/s [first]")
-          if (op ~ /MKDIRS|DELDIRS|STAT|DELFILES|LISTOBJ|MKBUCKETS/ || iops=="0") iops=g("entries/s [first]")
+          if (op ~ /MKDIRS|DELDIRS|RMDIRS|STAT|DELFILES|RMFILES|LISTOBJ|MKBUCKETS/ || iops=="0") iops=g("entries/s [first]")
           r=g("rwmix read IOPS [first]"); if (r=="") r=g("rwmix read entries/s [first]")
           tot=iops+r
-          printf "%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s\n", phase, op, iops, (r==""?"-":r), tot, g("MiB/s [first]"), (r==""?"-":g("rwmix read MiB/s [first]")), g("IO lat us [avg]"), g("rwmix read IO lat us [avg]"), (cpu==""?"-":cpu)
-          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), g("rwmix read MiB/s [first]"), g("IO lat us [avg]"), g("rwmix read IO lat us [avg]"), pw[op], pr[op], $(h["time ms [last]"]), dsg, dir, sw, cpu >> sum
+          la=g("IO lat us [avg]"); if (la=="") la=g("Ent lat us [avg]")
+          lr=g("rwmix read IO lat us [avg]"); if (lr=="") lr=g("rwmix read Ent lat us [avg]")
+          split(pc[op], q, ":")   # w50 w99 w999 r50 r99 r999
+          printf "%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s\n", phase, op, iops, (r==""?"-":r), tot, g("MiB/s [first]"), (r==""?"-":g("rwmix read MiB/s [first]")), la, lr, (cpu==""?"-":cpu), (s[1]==""?"-":s[1]), (s[2]==""?"-":s[2])
+          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), g("rwmix read MiB/s [first]"), la, lr, q[2], q[5], $(h["time ms [last]"]), dsg, dir, sw, cpu, q[1], q[4], q[3], q[6], s[1], s[2], s[4], tail >> sum
         }' "$f"
     done
   } | tee "$out"
   local f2 pct=""
   for f2 in "$RUN_DIR"/*.txt; do
     [ -e "$f2" ] || continue
-    pct+=$(awk -v p="$(basename "$f2" .txt)" '/^[A-Z]/{op=$1} /IO (rd |wr )?lat % us/{sub(/^ +/,""); printf "%-14s %-8s %s\n", p, op, $0}' "$f2")$'\n'
+    pct+=$(awk -v p="$(basename "$f2" .txt)" '/^[A-Z]/{op=$1} /lat % us/{sub(/^ +/,""); printf "%-14s %-8s %s\n", p, op, $0}' "$f2")$'\n'
   done
-  [ -n "${pct//[$'\n']/}" ] && { echo "--- IO latency percentiles (us) ---"; printf '%s' "$pct" | grep -v '^$'; } | tee -a "$out"
+  [ -n "${pct//[$'\n']/}" ] && { echo "--- latency percentiles (us) ---"; printf '%s' "$pct" | grep -v '^$'; } | tee -a "$out"
+  if [ "$WRITE_MODE" = fresh ] && [ -f "$RUN_DIR/$TNAME.csv" ]; then   # a fresh write runs once, not in a loop
+    awk -F, -v d="$DURATION" 'NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next } /^[0-9]/ { t=$(h["time ms [last]"])/1000
+      if (t < 0.9*d) printf "NOTE: WRITE_MODE=fresh wrote the whole dataset in %.0f s (of DURATION=%s s): a larger DATASET_SIZE gives a longer, steadier measurement\n", t, d; exit }' "$RUN_DIR/$TNAME.csv" | tee -a "$out"
+  fi
+  local un
+  un=$(for f in "$RUN_DIR"/*.live; do [ -e "$f" ] || continue; ph=$(basename "$f" .live); set -- $(steady "$ph"); [ "$4" = unsteady ] && echo "$ph (CoV $1%, drift $2%)"; done)
+  [ -z "$un" ] || { echo "UNSTEADY: the rate changed during: $(echo $un | sed 's/) /), /g'). The number is an average over a moving target:"
+                    echo "          longer WARMUP / DURATION, or look at <phase>.live (one row per ${LIVE_INT} ms) for where it moved."; } | tee -a "$out"
   return 0
 }
 
@@ -1212,7 +1368,11 @@ cache_check() {
   DATASET_BYTES=$(dataset_bytes 2>/dev/null || echo 0)
   [ "${DATASET_BYTES:-0}" -gt 0 ] || return 0
   if [ -z "$STORAGE_CACHE" ] || [ "$CACHE_CHECK" = off ]; then
-    log "dataset of this test: $(hr "$DATASET_BYTES") (set STORAGE_CACHE=<size> to check it against the storage cache)"
+    if [ -z "$STORAGE_CACHE" ] && [ "$CACHE_CHECK" != off ] && [[ $TEST =~ ^(02|04|05|06|07|08|14|16)$ ]]; then
+      warn "dataset of this test: $(hr "$DATASET_BYTES"), storage cache unknown: this read result may come from the storage cache (RAM/NVRAM/SSD tier). Set STORAGE_CACHE=<size> (controllers' DRAM + cache tier) to check it, CACHE_CHECK=off to silence"
+    else
+      log "dataset of this test: $(hr "$DATASET_BYTES") (set STORAGE_CACHE=<size> to check it against the storage cache)"
+    fi
     return 0
   fi
   local cache ratio; cache=$(to_bytes "$STORAGE_CACHE")

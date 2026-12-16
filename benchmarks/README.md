@@ -184,6 +184,32 @@ DETACH=1 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01   # default: sur
 ./benchmarks/cleanup.sh all DELETE_NAMESPACE=1
 ```
 
+### 12. Numbers you can trust: warmup, steady state, repeats
+```bash
+# 3 runs of the same test: median / min / max and the spread between them (the dataset is written once)
+./benchmarks/raw-block/02-read-iops.sh $B PODS=4 REPEATS=3
+# -> results/rep-<date>-raw-block-02.txt:
+#    phase   runs  ops/s(med)  min     max     cov%  MiB/s(med) rd_avg rd_p99 ... steady
+#    read-iops  3     412000  405100  415800   1.3     1609      0.62   1.90       ok
+
+# flash with a large write cache: 5 min warmup, 30 min measured, unsteady above 5 %
+./benchmarks/xfs/01-write-iops.sh $B WARMUP=300 DURATION=1800 STEADY_COV=5 STEADY_DRIFT=5
+
+# find-max where every step is the median of 3 runs (the ladder stops on the median, not on one lucky run)
+./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=02 REPEATS=3
+
+# a quick look: no warmup, 1 min per phase
+./benchmarks/s3/02-read-iops.sh $S WARMUP=0 DURATION=60
+```
+
+### 13. New data vs. overwrite (`WRITE_MODE`)
+```bash
+./benchmarks/xfs/03-write-throughput.sh $B WRITE_MODE=fresh       # new files: the filesystem allocates while writing
+./benchmarks/xfs/03-write-throughput.sh $B                        # default overwrite: rewrites the prepared files
+./benchmarks/s3/01-write-iops.sh $S WRITE_MODE=fresh              # every PUT creates a new key (removed afterwards)
+./benchmarks/s3/03-write-throughput.sh $S WRITE_MODE=fresh DATASET_SIZE=2t   # big enough to last DURATION
+```
+
 ## The tests
 
 | # | Test | NFS / XFS (files) | Raw block | S3 |
@@ -265,6 +291,17 @@ per thread, the volume size). See "Datasets" below.
 | `PREPARE` | auto | `auto`, `always`, `never` | `auto` writes the dataset once (again only when its size changes or more pods need it) |
 | `STORAGE_CACHE` | – | cache of the storage system, e.g. `512g` | Warns when the dataset is smaller than 2 × the cache |
 | `BLOCKVARPCT` | – (100) | random share of every written block | 100 = incompressible (worst case), 50 ≈ 2:1 compressible, 0 = dedupable. Lower values make arrays with data reduction look faster |
+
+### Measurement quality (all protocols, see "Measurement quality" below)
+| Key | Default | What it is | What changing it does |
+|---|---|---|---|
+| `WARMUP` | 30 (S3 matrix 18: 0) | seconds of the same load before every timed measured phase, not measured | Gets the storage out of its idle state (empty write cache, cold read cache, idle CPUs, new S3 connections). 0 = off. Longer (120–300) for flash with large write caches |
+| `REPEATS` | 1 | the measured part runs N times (the dataset is prepared once) | Prints median / min / max and the spread (CoV) between the runs. 3 = enough to see whether one number can be trusted. Works for single tests and for every step of 12 / 17 |
+| `STEADY_COV` | 10 | % variation of the per-interval rate inside a phase above which it is `unsteady` | Lower = stricter. Also the limit for the spread between `REPEATS` |
+| `STEADY_DRIFT` | 10 | % change between the first and the last third of a phase above which it is `unsteady` | Catches a rate that keeps falling (write cache filling up, garbage collection starting) or rising (cache warming up) |
+| `LIVE_INT` | ~30 samples per phase (1000–5000 ms) | interval of the live line and of the `<phase>.live` time series | Shorter = finer time series (more samples for the steady-state check) |
+| `WRITE_MODE` | overwrite | write tests 01 03 09: `overwrite` = rewrite an existing dataset, `fresh` = write data that did not exist before | Two different costs: `fresh` measures allocation (xfs / nfs 03: new files; S3 01 03 09: new keys), `overwrite` rewrites (S3: replaces objects, old versions / GC). Raw block: overwrite only |
+| `SWEEP_S3_DATASET` | same | S3 read sweeps over `THREADS`: `same` = every step reads the whole dataset; `subset` = written once for the highest step, smaller steps read a part of it | `same` is fair (the same working set at every step) but writes the dataset again when the thread count changes; `subset` is faster |
 
 ### Client resources and measurement
 | Key | Default | What it is | What changing it does |
@@ -507,9 +544,17 @@ column (busiest daemon, in % of its CPU request, or of the node's cores without 
 - It prints every step and `BEST within target`: the best step that met the target, with its `PODS` and `THREADS`.
   The table is saved as `results/sweep-<time>.txt`. Test 12 prints the same verdict column.
 
-S3 datasets are per thread, and a run with fewer pods or threads reads a subset of a larger dataset. So a new
-prepare happens only when a run needs more threads × pods than were prepared; the read IOPS ladder writes its
-dataset once, for its highest step.
+- With the AIO emulation (async IO blocked, see below) `THREADS × IODEPTH` is capped at `AIO_MAX_THREADS` per pod.
+  A step whose total load equals the step before is marked `same load (thread cap)` and the ladder stops: it is not
+  a new data point, and it is no sign of saturation either. Add `PODS`.
+- `REPEATS=3` makes every step the median of three runs; the table then has the spread (`cov%`) and the steady-state
+  check (`steady`) of every step.
+
+S3 datasets are per thread: a run reads only the objects of its own threads. In a read ladder over `THREADS`,
+`SWEEP_S3_DATASET=same` (default) keeps the working set the same at every step: the objects per thread follow
+the thread count, and a step with another count writes the dataset again. `SWEEP_S3_DATASET=subset` writes it
+once for the highest step; the smaller steps then read only `THREADS / highest` of it - faster, but a smaller,
+cache-friendlier working set (the `dataset` column shows it).
 
 Give `S3_ENDPOINT` all VIPs / nodes of the storage, comma separated: elbencho spreads the threads over them.
 
@@ -521,6 +566,8 @@ only in the tests that use it (S3 mixes, async checkpoints).
 If the dataset fits into the storage system's cache, you measure the cache, not the disks. Every run prints the
 dataset size of its measured phase. With `STORAGE_CACHE` set, it compares the dataset with the cache: it warns, or
 with `CACHE_CHECK=fail` stops before deploying, when the dataset is smaller than `CACHE_FACTOR` × cache.
+Without `STORAGE_CACHE`, the read tests (02 04 05–08 14 16) print a warning that their result may come from the
+cache; the S3 IOPS and mix datasets in particular are small by default (16g). `CACHE_CHECK=off` silences it.
 
 To find the cache size:
 - **Vendor arrays:** controller memory of all controllers, plus the SSD cache tier.
@@ -548,6 +595,9 @@ Or measure it, by sweeping the dataset size. The point where IOPS drop is where 
 Arrays with inline compression/dedup report very different numbers for the three settings, and the gap shows how
 much the array's data reduction contributes.
 
+The value is part of the dataset: changing `BLOCKVARPCT` writes the dataset again (the next read test does not
+read data that was written with another setting).
+
 ## Metadata (test 11)
 
 Test 11 creates, reads the attributes of (stat / HEAD), lists (S3) and deletes many empty files or objects, and
@@ -558,6 +608,18 @@ reports operations per second and their latency. It measures the metadata path o
 | `META_FILES` | nfs, xfs: 10000; S3: 2000 | files / objects **per thread** (the same meaning on every protocol) |
 | `META_DIRS` | one directory per 1000 files | nfs, xfs only: directories per thread the files are spread over (files per directory are rounded up, e.g. 2500 files = 3 x 834) |
 | `THREADS` | 16 | threads per daemon; total files = `PODS × THREADS × META_FILES` |
+| `META_NOCACHE` | 1 | nfs (`NFS_SERVER` mode): mount with `actimeo=0,lookupcache=none` for test 11 only |
+
+**The client cache.** The NFS client keeps file attributes and name lookups in the pod's RAM. A stat right after
+the create of the same file is then answered without asking the server (measured on this suite: 1.7 million
+"stats"/s from the cache vs. ~2,000/s from the server). With `META_NOCACHE=1` test 11 mounts without these caches,
+so every stat and lookup is a server round trip; the daemons restart for test 11 and again for the next test (the
+mount options are part of the pod). With `NFS_STORAGE_CLASS` the options come from the StorageClass: add
+`actimeo=0,lookupcache=none` to its `mountOptions` for test 11. Local filesystems (xfs) always answer a stat from
+the kernel's inode cache - their test 11 measures the create and delete path, the stat numbers are RAM.
+
+The latency of every metadata operation (per file / directory / object) is in `summary.txt` and `summary.csv`
+(`lat_avg_us`, `p50_us`, `p99_us`, `p999_us`).
 
 Without `META_DIRS` the runner spreads the files itself, so you only say how many files you want:
 ```bash
@@ -638,9 +700,25 @@ Each run writes `results/<protocol>/<NN-test>/<timestamp>/`:
 - `console.log`: full output
 - `params.env` + `values.yaml`: exactly what was run, so you can repeat it
 
+- `<phase>.live`: time series of every measured phase, one row per `LIVE_INT` ms (rate, latency, CPU of all
+  daemons together). This is where you see a write cache filling up or garbage collection starting
+- `<phase>.cpu`: CPU used by the daemons during the phase
+
+With `REPEATS=N` there is also `results/rep-<date>-<protocol>-<test>.txt`: median, min, max and CoV over the runs.
+
 All runs are also appended to **`results/summary.csv`**, one row per phase, for comparing runs in Excel or Sheets.
-It includes the p99 latency, `nconnect`, iodepth, the elapsed time of the slowest pod, and the CPU use of the
-busiest daemon (`client_cpu_pct`).
+It includes `nconnect`, iodepth, the elapsed time of the slowest pod, the CPU use of the busiest daemon
+(`client_cpu_pct`), and:
+
+| column | meaning |
+|---|---|
+| `lat_avg_us`, `p50_us`, `p99_us`, `p999_us` (+ `read_*` for the read half of a mix) | latency per IO (S3: per request). Operations without IO (metadata: mkdir, stat, delete) get their latency per file / dir / object |
+| `steady_cov_pct`, `steady_drift_pct`, `steady` | the steady-state check of the phase (see "Measurement quality") |
+| `repeat_id` | the runs of one `REPEATS` series share it |
+| `warmup_s`, `write_mode` | how the phase was run |
+
+The percentiles are elbencho's histogram buckets (`99%<=5120` = at most 5120 µs), so they are upper bounds with
+a few % resolution, not exact values.
 
 Numbers are elbencho's **"first done"** values: the rate while all workers were still running (no tail effect).
 This is the right value for aggregate IOPS and throughput.
@@ -658,12 +736,66 @@ Files and Google Cloud:
 - **Reads come from a prepared dataset.** Reads from never-written (thin) blocks are unrealistically fast, so raw
   devices are preconditioned with one full sequential write.
 - **Steady state:** for SSD/flash write tests, use long runs (`DURATION=1800`) to get past write caches and garbage
-  collection.
+  collection. The runner checks every phase (see "Measurement quality").
 - **NFS:** `nconnect` has a big effect on IOPS (vendors report ~3× for 4k random reads). Compare with
   `./nfs/12-scaling-sweep.sh SWEEP_TEST=02 SWEEP_NCONNECT="1 4 8 16" SWEEP_PODS="4"`.
   Opinions differ on `rsize`/`wsize` (1M vs 64k), so measure both.
 - **Spread the daemons over nodes** (`SPREAD=required`) so that the network and CPU of a single node don't
   become the limit.
+
+## Measurement quality
+
+One run of a storage benchmark gives one number. Three things decide whether that number means anything:
+
+**1. Warmup (`WARMUP`, default 30 s).** An idle storage system is not in the state it is in under load: its write
+cache is empty (the first seconds of writes land in RAM/NVRAM at full speed), its read cache is cold, its CPUs
+sleep, and an S3 client still opens connections. Before every timed measured phase the runner runs the **same
+command** for `WARMUP` seconds and throws the result away; the measured phase follows right after it. Phases that
+run once instead of in a loop (`WRITE_MODE=fresh`, metadata, the S3 matrix DELETE) have no warmup.
+
+**2. Steady state (every phase).** Every measured phase writes a time series (`<phase>.live`, one row per
+`LIVE_INT`). After the run the runner computes, over the full intervals:
+
+| value | how | unsteady when |
+|---|---|---|
+| CoV | standard deviation / mean of the per-interval IOPS | > `STEADY_COV` (10 %) |
+| drift | (mean of the last third − mean of the first third) / mean | more than ± `STEADY_DRIFT` (10 %) |
+
+An `UNSTEADY` line after the results means: the number is the average of a rate that kept moving. Typical causes
+and what to do:
+- **negative drift on writes**: a write cache filled up, or garbage collection started. Longer `WARMUP` / `DURATION`
+  (flash: `WARMUP=300 DURATION=1800`), until the drift is gone: that is the sustained rate.
+- **positive drift on reads**: a cache is warming up. A larger `DATASET_SIZE`, or a longer `WARMUP`.
+- **high CoV, no drift**: the rate jumps (noisy neighbours, network, a throttle). Look at `<phase>.live`.
+
+This follows the SNIA Solid State Storage PTS idea (steady state = the rate varies within a narrow band and has no
+trend), checked on one phase instead of a series of rounds.
+
+**3. Repeats (`REPEATS=N`).** Two runs of the same test rarely give the same number. `REPEATS=3` runs the
+measured part three times (the dataset is written once) and reports the **median** and the CoV between the runs.
+A CoV above `STEADY_COV` is printed as a warning: a difference between two systems smaller than that spread is not
+a difference. With `REPEATS` in test 12 / 17, every step is the median of its runs, so a ladder does not stop (or
+go on) because of one noisy run.
+
+Rules of thumb: a quick look `WARMUP=0 DURATION=60`; a normal result the defaults (30 s + 5 min); a result to
+publish or to decide on `REPEATS=3`, `DURATION` ≥ 600, and no `UNSTEADY` line.
+
+### New data vs. overwrite (`WRITE_MODE`)
+
+Writing new data and overwriting existing data are different operations for most storage systems:
+a filesystem allocates blocks for a new file (and a thin volume its backing store), an object store adds an index
+entry for a new key but has to retire the old version (garbage collection, versioning) for an overwrite.
+Before, test 03 measured whichever happened to be the case (new files when it ran first, an overwrite after a read
+test). Now it is chosen:
+
+| | `overwrite` (default) | `fresh` |
+|---|---|---|
+| nfs / xfs 03 | prepares the dataset, then rewrites it in a loop | deletes the dataset files (not measured), then writes them as new files **once**, at most `DURATION` s |
+| raw block 01 03 09 | rewrites the preconditioned device | not possible (a device has nothing to allocate) |
+| S3 01 03 09 | writes the dataset first, then PUTs replace those objects in a loop | every PUT goes to a new key under `fresh/<run>/`, once, at most `DURATION` s; the keys are deleted afterwards (not measured) |
+
+A `fresh` run that finishes the whole dataset before `DURATION` says so: raise `DATASET_SIZE` for a longer
+measurement. The read tests prepare their dataset again after an nfs / xfs `fresh` run.
 
 ## How the 70/30 mixes work
 - **Files / block devices:** `--rwmixpct 70` makes every thread do 70% reads and 30% writes, at random offsets.
@@ -676,6 +808,15 @@ Files and Google Cloud:
   The chart runs two elbencho services per pod for this (ports 1611 and 1612). The summary prints the
   **combined** result and the real read share that was achieved. elbencho's custom tree mode supports only one
   bucket, so the mixes use the bucket `<BUCKET_PREFIX>-mix`.
+
+  **The request mix is not the thread split.** `READ_PCT` splits the threads; how many requests each side makes
+  depends on its latency. GETs are usually faster than PUTs, so 70 % reader threads give more than 70 % GETs.
+  The summary prints the real share and, when it is off by more than 5 points, the `READ_PCT` that gives the
+  wanted request mix (from the measured per-thread rates):
+  ```
+  COMBINED  ops/s read=1794 write=410 total=2204  (read share 81.4%) ...
+  NOTE      the request mix is 81/19, not the 70/30 thread split ... For a 70% request mix set READ_PCT=55 (estimate)
+  ```
 
   **The common start.** elbencho checks `--start` only after its setup: it connects to every daemon and uploads the
   treefile (one line per object, millions for test 06) to every daemon, which parses it. A fixed lead time of a few

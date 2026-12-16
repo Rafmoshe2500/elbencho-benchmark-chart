@@ -68,7 +68,7 @@ for t in $TARGETS; do
   for it in $ITEMS; do
     tn=${it#max:}; tag="$ID-$l-$tn"
     echo; echo "================= $l ($COMPARE_VAR=$v): $([ "$it" = "$tn" ] && echo "test $tn" || echo "find-max on test $tn") ================="
-    common=(${args[@]+"${args[@]}"} "$COMPARE_VAR=$v" "RELEASE_PREFIX=$(printf 'cmp-%s' "$l" | tr 'A-Z' 'a-z')" "SWEEP_TAG=$l-$tn" "SWEEP_TEST=$tn" "RESULTS_DIR=$RESULTS_DIR")
+    common=(${args[@]+"${args[@]}"} "$COMPARE_VAR=$v" "RELEASE_PREFIX=$(printf 'cmp-%s' "$l" | tr 'A-Z' 'a-z')" "SWEEP_TAG=$tag" "SWEEP_TEST=$tn" "RESULTS_DIR=$RESULTS_DIR")
     if [ "$it" = "$tn" ]; then
       pods=auto; for kv in ${args[@]+"${args[@]}"}; do [[ $kv == PODS=* ]] && pods=${kv#PODS=}; done
       one=(); for kv in ${common[@]+"${common[@]}"} ${ex[@]+"${ex[@]}"}; do [[ $kv == SWEEP_[A-Z]*=* && $kv != SWEEP_TAG=* && $kv != SWEEP_TEST=* ]] || one+=("$kv"); done
@@ -76,7 +76,7 @@ for t in $TARGETS; do
     else
       "$D/lib/run.sh" "$P" 17 ${common[@]+"${common[@]}"} ${ex[@]+"${ex[@]}"} || echo "($l: find-max on $tn failed)"
     fi
-    f=$(ls -t "$RESULTS_DIR"/sweep-*-"$l-$tn".tsv 2>/dev/null | head -1)
+    f=$(ls -t "$RESULTS_DIR"/sweep-*-"$tag".tsv 2>/dev/null | head -1)
     m=2; case $tn in 03|04) m=3 ;; esac
     # best step within the target; if none, the best step at all (marked with its verdict)
     if [ -n "$f" ]; then

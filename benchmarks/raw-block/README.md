@@ -24,6 +24,9 @@ B="STORAGE_CLASS=my-block-sc"
 | load generators | 2 pods (test 17: one per node) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
 | CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
 | duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
+| warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
+| steady-state check of every phase | unsteady above 10 % CoV or 10 % drift | `STEADY_COV=5 STEADY_DRIFT=5` |
 | dataset | 4t (4 TiB) in total; the tested range of every device = `DATASET_SIZE / PODS` | `DATASET_SIZE=10t` |
 | latency target, avg/p99 ms | read `2/5`, write `2/10` (03, 04, 07: × 10) | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
