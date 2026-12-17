@@ -3,6 +3,14 @@
 #   usage: ./cleanup.sh <nfs|xfs|raw-block|s3|all> [NAMESPACE=...] [DELETE_NAMESPACE=1]
 # S3 buckets / objects are NOT deleted (they live outside the cluster).
 set -euo pipefail
+BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=benchmarks/lib/help.sh
+source "$BENCH_DIR/lib/help.sh"
+_HELP_MODE=$(help_flag_in "$@")
+if [ -n "$_HELP_MODE" ]; then
+  help_cleanup "$_HELP_MODE"
+  exit 0
+fi
 P=${1:?usage: cleanup.sh <nfs|xfs|raw-block|s3|all> [KEY=VALUE ...]}; shift
 for kv in "$@"; do export "${kv?}"; done
 : "${NAMESPACE:=elbencho-bench}"; : "${RELEASE_PREFIX:=eb}"
@@ -17,5 +25,7 @@ for p in $S; do
     kubectl delete pv -l "app.kubernetes.io/instance=$rel" --ignore-not-found >/dev/null
   done
 done
-[ "${DELETE_NAMESPACE:-0}" = 1 ] && kubectl delete namespace "$NAMESPACE" --ignore-not-found
+if [ "${DELETE_NAMESPACE:-0}" = 1 ]; then
+  kubectl delete namespace "$NAMESPACE" --ignore-not-found
+fi
 echo done

@@ -1,9 +1,8 @@
-# Raw block devices (volumeMode: Block): how to run every test
+# Raw block devices (`volumeMode: Block`): how to run every test
 
-Every daemon gets its own PVC from `STORAGE_CLASS` as a raw device at `/dev/elbencho` (no filesystem). **The tests overwrite the device.**
+Every daemon gets its own PVC from `STORAGE_CLASS` attached as a raw device at `/dev/elbencho` (no filesystem). **The tests overwrite the device.** Single tests (`08`, `09`) use a second deployment (`eb-blk-single`) sharing one device (same node for RWO; `ACCESS_MODE=ReadWriteMany` to spread). Test `11` (metadata) does not apply.
 
-All variables, what they change, and the background are in [../README.md](../README.md). Every value is `KEY=VALUE`,
-as an argument or an environment variable; arguments win.
+For shared defaults, profiles (`PROFILE=quick|standard|research`), dry runs (`PLAN=1`), symbolic `TESTS`, `--help`/`--help-adv`, parameter precedence, and result files, see [../README.md](../README.md#quick-start) and [Shared defaults](../README.md#shared-defaults).
 
 ## Connection (needed by every command)
 
@@ -17,50 +16,75 @@ B="STORAGE_CLASS=my-block-sc"
 | `ACCESS_MODE` | ReadWriteOnce | `ReadWriteMany` lets tests 08/09 spread over nodes |
 | `PVC_SIZE` | sized for the dataset | volume per daemon; larger existing volumes are reused |
 
-## Defaults of every test
+## Protocol defaults and notes
+
+Everything not listed here uses the [shared defaults](../README.md#shared-defaults).
 
 | | Default | Change with |
 |---|---|---|
-| load generators | 2 pods (test 17: one per node) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
-| CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
-| duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
-| dataset | 4t (4 TiB) in total; the tested range of every device = `DATASET_SIZE / PODS` | `DATASET_SIZE=10t` |
+| preconditioning | `fill` (1× 1m sequential write) | `PRECOND=none`, `seq2x` (2× 128k), `steady` (SNIA SSS PTS; `PRECOND_BS`, `PRECOND_ROUND_S`, `PRECOND_MAX_ROUNDS`) |
+| dataset | `4t` total; tested range per device = `DATASET_SIZE / PODS` | `DATASET_SIZE=10t` |
 | latency target, avg/p99 ms | read `2/5`, write `2/10` (03, 04, 07: × 10) | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
-The dataset is written once per deployment, in 1 MiB blocks (`-b 1m --direct`), by the first test that needs it; the
-other tests reuse it. Tests 08/09 use a second deployment with its own target and dataset.
+- **Prepare & validation:** filled once per deployment (`-b 1m --direct`); reused after checking recorded PVC UIDs (`elbencho-bench/dataset-pvc-uids`) and `blockdev --getsize64 /dev/elbencho` (when present). `PRECOND=seq2x` and `PRECOND=steady` write `precond.txt`; a later default `PRECOND=fill` preserves an existing `seq2x`/`steady` marker.
+- **`PROFILE=research`:** applies `WARMUP=60`, `DURATION=600`, `REPEATS=3`, `COOLDOWN=60`, `PRECOND=steady`, `CLIENT_CPU=1` (`raw-block` is the only protocol where `research` enables `PRECOND=steady` automatically; override with `PRECOND=fill` if desired).
+- **`WRITE_MODE`:** `overwrite` only (raw devices have no filesystem allocation).
 
-Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod and a
-`TARGET ... within / OVER the target` line, and appends one row per phase to `benchmarks/results/summary.csv`.
+## Quick start and sample output
+
+```bash
+./benchmarks/raw-block/02-read-iops.sh --help                          # key options (--help-adv for all)
+./benchmarks/raw-block/02-read-iops.sh $B PROFILE=quick PLAN=1         # preview without touching the cluster
+./benchmarks/raw-block/02-read-iops.sh $B PROFILE=research PLAN=1      # includes PRECOND=steady, COOLDOWN=60, REPEATS=3
+./benchmarks/run-suite.sh raw-block $B PROFILE=quick                   # sanity set (01 02 03 04 10), 10s/60s
+```
+
+Sample `run-suite.sh` output with `PROFILE=quick PLAN=1`:
+
+```
+[suite] profile 'quick': default TESTS=sanity
+resolved tests (raw-block, 5): 01-write-iops 02-read-iops 03-write-throughput 04-read-throughput 10-latency-qd1
+=== SUITE PLAN: raw-block (5 test(s), profile: quick) ===
+...
+Estimated suite total time: 7m (420s) + deploy/overhead
+PLAN=1: plan only, nothing was run.
+```
+
+Sample `02-read-iops.sh` live `summary.txt` lines (2 pods, 4 GiB dataset):
+
+```
+PHASE          OP                 IOPS      RD-IOPS   TOTAL-IOPS      MiB/s   RD-MiB/s      LAT-us   RD-LAT-us  CPU%    COV%  DRIFT%  SKEW%
+read-iops      READ              10127            -        10127         39          -       45508                 1       -       -  126.5
+TARGET read-iops      read avg 45.51 / p99 155.65 ms, write avg - / p99 - ms  ->  OVER the target  (read avg <= 2, p99 <= 5; write avg <= 2, p99 <= 10 (ms))
+```
 
 ## The tests
 
-### 01 – Max write IOPS
+See [The tests](../README.md#the-tests) for the full overview.
 
-4k random writes (`--direct`) to /dev/elbencho.  
-Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod).
+### 01 – Max write IOPS
+Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod, `--direct` on `/dev/elbencho`).
 
 ```bash
 ./benchmarks/raw-block/01-write-iops.sh $B PODS=4
 ./benchmarks/raw-block/01-write-iops.sh $B PODS=auto THREADS=16 IODEPTH=32
 ./benchmarks/raw-block/01-write-iops.sh $B PODS=4 BS=8k DURATION=1800   # steady state of the flash
+./benchmarks/raw-block/01-write-iops.sh $B PODS=4 PRECOND=seq2x        # 2x sequential 128k preconditioning
+./benchmarks/raw-block/01-write-iops.sh $B PODS=4 PRECOND=steady PRECOND_BS=4k PRECOND_ROUND_S=60 PRECOND_MAX_ROUNDS=25
 ```
 
 ### 02 – Max read IOPS
-
-4k random reads of the prepared dataset.  
 Defaults: `BS=4k` `THREADS=16` `IODEPTH=16`.
 
 ```bash
 ./benchmarks/raw-block/02-read-iops.sh $B PODS=4
 ./benchmarks/raw-block/02-read-iops.sh $B PODS=auto IODEPTH=64
 ./benchmarks/raw-block/02-read-iops.sh $B PODS=4 DATASET_SIZE=8t   # a dataset far beyond the cache
+./benchmarks/raw-block/02-read-iops.sh $B PODS=4 PREPARE=always COOLDOWN=120   # let write caches / SCM drain before reading
 ```
 
 ### 03 – Max write throughput
-
-Sequential writes of large blocks.  
-Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
+Defaults: `BS=1m` `THREADS=8` `IODEPTH=4` (sequential).
 
 ```bash
 ./benchmarks/raw-block/03-write-throughput.sh $B PODS=4
@@ -69,9 +93,7 @@ Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
 ```
 
 ### 04 – Max read throughput
-
-Sequential reads of large blocks from the dataset.  
-Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
+Defaults: `BS=1m` `THREADS=8` `IODEPTH=4` (sequential).
 
 ```bash
 ./benchmarks/raw-block/04-read-throughput.sh $B PODS=4
@@ -79,9 +101,7 @@ Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
 ```
 
 ### 05 – 70/30 mix, 32k-128k
-
-70% reads / 30% writes, random, every IO 32k, 64k or 128k (`--rwmixpct`).  
-Defaults: `BS_MIX=32k:1,64k:1,128k:1` `READ_PCT=70` `THREADS=16` `IODEPTH=8`.
+Defaults: `BS_MIX=32k:1,64k:1,128k:1` `READ_PCT=70` `THREADS=16` `IODEPTH=8` (`--rwmixpct`).
 
 ```bash
 ./benchmarks/raw-block/05-mix70-32k-128k.sh $B PODS=4
@@ -89,8 +109,6 @@ Defaults: `BS_MIX=32k:1,64k:1,128k:1` `READ_PCT=70` `THREADS=16` `IODEPTH=8`.
 ```
 
 ### 06 – 70/30 mix, 4k
-
-The same with 4k IOs.  
 Defaults: `BS_MIX=4k` `READ_PCT=70` `THREADS=16` `IODEPTH=16`.
 
 ```bash
@@ -99,8 +117,6 @@ Defaults: `BS_MIX=4k` `READ_PCT=70` `THREADS=16` `IODEPTH=16`.
 ```
 
 ### 07 – 70/30 mix, 256k-1m
-
-The same with large IOs.  
 Defaults: `BS_MIX=256k:1,512k:1,1m:1` `THREADS=8` `IODEPTH=4`.
 
 ```bash
@@ -108,38 +124,30 @@ Defaults: `BS_MIX=256k:1,512k:1,1m:1` `THREADS=8` `IODEPTH=4`.
 ```
 
 ### 08 – Read IOPS on one target
-
-Like 02, but all pods on ONE PVC (ReadWriteOnce: on the same node; `ACCESS_MODE=ReadWriteMany` lets them spread). Shows whether one volume is a bottleneck. The whole `DATASET_SIZE` is on the one target.  
-Defaults: as 02.
+All pods share one PVC (RWO: same node; `ACCESS_MODE=ReadWriteMany` to spread). Defaults: as 02.
 
 ```bash
 ./benchmarks/raw-block/08-single-target-read-iops.sh $B PODS=4
 ```
 
 ### 09 – Write IOPS on one target
-
-Like 01, on the one shared target.  
-Defaults: as 01.
+Same as 08, for writes. Defaults: as 01.
 
 ```bash
 ./benchmarks/raw-block/09-single-target-write-iops.sh $B PODS=4
 ```
 
 ### 10 – Latency at queue depth 1
-
-4k random read, then 4k random write, one thread, one IO at a time: the pure latency with p99, p99.9, p99.99.  
-Defaults: `BS=4k`, 1 thread, QD1, 5 min each phase.
+Defaults: `BS=4k`, `LAT_PODS=1` (set `LAT_PODS=all` for 1 stream per daemon), 1 thread, QD1.
 
 ```bash
-./benchmarks/raw-block/10-latency-qd1.sh $B PODS=1
-./benchmarks/raw-block/10-latency-qd1.sh $B PODS=1 BS=16k
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=4               # 1 active daemon (true QD1)
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=4 BS=16k
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=4 LAT_PODS=all  # 1 stream on every daemon
 ```
 
 ### 17 – Find the maximum within the latency target
-
-A pod on every node (`PODS=auto`, `CPU=auto`), `SWEEP_TEST` with a growing load: IODEPTH `1 2 4 … 128` (03/04/07: `1 … 32`) at `THREADS` 16 (8), 5 min per step. It stops when
-the latency target is missed, when two steps gain less than 3%, or when the pods run out of CPU, and prints
-`BEST within target` with the settings of the best step.
+IODEPTH ladder `1 … 128` (03/04/07: `1 … 32`), `PODS=auto`, `CPU=auto`, `FIND_REFINE=2`; see [Finding the maximum](../README.md#finding-the-maximum).
 
 ```bash
 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01     # max write IOPS
@@ -148,11 +156,21 @@ the latency target is missed, when two steps gain less than 3%, or when the pods
 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=04     # max read throughput
 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=02 LAT_READ=1/3 DURATION=120     # own target, 2-min steps
 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01 THREADS=32 SWEEP_IODEPTH="8 16 32 64 128 256"     # own ladder
+./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=02 LAT_READ=1/3 FIND_REFINE=3        # 3 bisection steps after the target was missed
+./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=04 NET_GBPS=25                         # stop when a node's NIC (25 Gbit/s) is full
 ```
 
-### 12 – Sweeps: one value at several steps, one table
+### 19 – Latency curve
+Defaults here: `THREADS=32 IODEPTH=1` (keep `IODEPTH=1` to avoid rate-limiter bursts); see [Latency vs. load](../README.md#latency-vs-load-test-19) for the sample table and methodology.
 
-`SWEEP_PODS` defaults to `1 2 4 8`, so give it for a fixed pod count too.
+```bash
+./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=02 THREADS=32 IODEPTH=1            # 4k random read at 10 25 50 75 90 % of the max
+./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=01 THREADS=32 IODEPTH=1            # 4k random write
+./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=05 THREADS=16 IODEPTH=1 CURVE_PCTS="25 50 75 90 95"   # 70/30 mix
+```
+
+### 12 – Sweeps
+`SWEEP_PODS` defaults to `1 2 4 8` (pass it even for a fixed pod count); see [Sweeps](../README.md#sweeps-test-12).
 
 ```bash
 ./benchmarks/raw-block/12-scaling-sweep.sh $B SWEEP_TEST=02 SWEEP_PODS="8 4 2 1"                        # load generators
@@ -168,10 +186,13 @@ the latency target is missed, when two steps gain less than 3%, or when the pods
 ./benchmarks/run-suite.sh raw-block $B PODS=auto
 ./benchmarks/run-suite.sh raw-block $B TESTS="01 02 03 04" PODS=auto CONTINUE=1
 
-# the same tests on two systems, side by side (default: find-max on 01 02 03 04)
-./benchmarks/compare.sh raw-block TARGETS="arrayA=sc-array-a arrayB=sc-array-b"
+# side-by-side comparison (ROUNDS=3 interleaves A/B/A/B)
+./benchmarks/compare.sh raw-block TARGETS="arrayA=sc-array-a arrayB=sc-array-b" ROUNDS=3
 
-# only deploy the pods and run elbencho yourself (prints the commands)
+# bundle a run, sweep, or date with SHA-256 MANIFEST (checks for literal secrets)
+./benchmarks/package.sh benchmarks/results/raw-block/02-read-iops/<timestamp>
+
+# only deploy the pods and run elbencho yourself
 ./benchmarks/deploy.sh raw-block $B PODS=auto
 
 # remove the deployments and volumes of this protocol

@@ -2,1304 +2,141 @@
 # elbencho benchmark runner.
 #   usage: run.sh <protocol> <test-id> [KEY=VALUE ...]
 #   protocol: nfs | xfs | raw-block | s3
-#   test-id:  01..17 (see benchmarks/README.md)
+#   test-id:  01..19, pgd, deploy (see benchmarks/README.md or run with --help)
 # All tunables can be given as KEY=VALUE arguments or as environment variables.
 set -euo pipefail
 
 BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 REPO_DIR=$(cd "$BENCH_DIR/.." && pwd)
 
-log()  { printf '\033[1;34m[bench]\033[0m %s\n' "$*" >&2; }
+log()  { if [ "${PLAN_QUIET_LOG:-0}" = 1 ]; then return 0; fi; printf '\033[1;34m[bench]\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m[bench] WARNING:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[bench] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
-# sizes: 4k / 16m / 2g / 1t / 50Gi / 1TiB / plain bytes -> bytes ; bytes -> "1.5 GiB"
-to_bytes() {
-  local v; v=$(printf "%s" "$1" | tr "A-Z" "a-z"); v=${v%b}; v=${v%i}
-  awk -v v="$v" 'BEGIN{ n=v+0; u=substr(v,length(v)); m=1
-    if(u=="k")m=1024; else if(u=="m")m=1048576; else if(u=="g")m=1073741824; else if(u=="t")m=1099511627776
-    printf "%.0f\n", n*m }'
-}
-hr() { awk -v b="$1" 'BEGIN{ split("B KiB MiB GiB TiB PiB",u," "); i=1; while (b>=1024 && i<6) { b/=1024; i++ } printf "%.1f %s", b, u[i] }'; }
-# average size of a weighted mix "32k:1,64k:2" (or a single size) in bytes
-mix_avg() { local tot=0 w=0 e s n; for e in ${1//,/ }; do s=$(to_bytes "${e%%:*}"); n=${e#*:}; [ "$n" = "$e" ] && n=1; tot=$((tot + s*n)); w=$((w + n)); done; echo $((tot / w)); }
+# Source engine modules in deterministic order (pure function/constant definitions).
+for _mod in help profile plan params summary report sweeps deploy exec metrics dataset provenance rest; do
+  # shellcheck disable=SC1090
+  source "$BENCH_DIR/lib/$_mod.sh"
+done
+unset _mod
 
-# CPU quantity ("8", "1.5", "500m") -> millicores
-to_milli() { awk -v v="$1" 'BEGIN{ if (v ~ /m$/) printf "%d\n", v+0; else printf "%d\n", v*1000 }'; }
+# Handle -h / --help / --help-adv before validating args, protocol, or cluster tools.
+_HELP_MODE=$(help_flag_in "$@")
+if [ -n "$_HELP_MODE" ]; then
+  _hp=(); for _ha in "$@"; do
+    case "$_ha" in -*|*=*) continue ;; *) _hp+=("$_ha") ;; esac
+  done
+  help_run "$_HELP_MODE" "${_hp[0]:-}" "${_hp[1]:-}"
+  exit 0
+fi
 
-# Result groups of one run from summary.csv, one line per group (tab separated, "-" = no value):
-#   1 group  2 ops/s  3 MiB/s  4 wr_avg_ms  5 wr_p99_ms  6 rd_avg_ms  7 rd_p99_ms  8 client_cpu_pct
-#   9 pods  10 threads  11 iodepth  12 block  13 nconnect  14 dataset
-# A group is a measured phase; the two halves of an S3 mix (mix-read + mix-write) are one group "mix".
-# Reads and writes keep separate latencies, because they have separate targets.
-run_rows() {
-  [ -f "$RESULTS_DIR/summary.csv" ] || return 0
-  awk -F, -v dir="$1" '
-    function mx(a, k, v) { if (v != "" && (!(k in a) || v+0 > a[k]+0)) a[k]=v+0 }
-    function ms(a, k) { return (k in a) ? sprintf("%.2f", a[k]/1000) : "-" }
-    NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-    $(h["run_dir"])==dir && $(h["phase"]) !~ /^(prepare|mkbucket)/ {
-      g=$(h["phase"]); mix=(g ~ /^mix-(read|write)$/); if (mix) g="mix"
-      if (!(g in ops)) { order[++n]=g; thr[g]=0 }
-      ops[g]+=$(h["total_iops"]); mib[g]+=$(h["mib_s"])+$(h["read_mib_s"])
-      op=$(h["operation"])
-      if (op ~ /^(READ|STAT|LISTOBJ)/) { mx(ra, g, $(h["lat_avg_us"])); mx(rp, g, $(h["p99_us"])) }
-      else { mx(wa, g, $(h["lat_avg_us"])); mx(wp, g, $(h["p99_us"]))
-             mx(ra, g, $(h["read_lat_avg_us"])); mx(rp, g, $(h["read_p99_us"])) }   # rwmix: read half
-      c=$(h["client_cpu_pct"]); if (c!="" && c+0>=cpu[g]+0) cpu[g]=c
-      thr[g]=(mix ? thr[g]+$(h["threads"]) : $(h["threads"])); qd[g]=$(h["iodepth"]); bs[g]=$(h["block"])
-      pods[g]=$(h["pods"]); nc[g]=$(h["nconnect"]); ds[g]=$(h["dataset_gib"])
-    }
-    END { for (i=1;i<=n;i++) { g=order[i]
-      printf "%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", g, ops[g], mib[g], ms(wa,g), ms(wp,g), ms(ra,g), ms(rp,g),
-        (cpu[g]==""?"-":cpu[g]), pods[g], thr[g], qd[g], bs[g], (nc[g]==""?"-":nc[g]), (ds[g]==""?"-":ds[g]"G") } }' "$RESULTS_DIR/summary.csv"
-}
-# Latency targets of a test in ms: "rd_avg rd_p99 wr_avg wr_p99" ("-" = none), from LAT_READ / LAT_WRITE
-# ("avg/p99", e.g. 2/5; "-/5" = only p99, "2" = only avg, empty = no target). Large-block tests (throughput 03/04
-# and the 256k-1m mix 07) get TPUT_LAT_FACTOR x the targets: one 1 MiB IO takes longer than a 4k IO.
-targets() {
-  local f=1; case "$1" in 03|04|07) f=${TPUT_LAT_FACTOR:-1} ;; esac
-  awk -v f="$f" -v r="${LAT_READ:-}" -v w="${LAT_WRITE:-}" '
-    function t(v) { return (v=="" || v=="-") ? "-" : v*f }
-    BEGIN { split(r, a, "/"); split(w, b, "/"); print t(a[1]), t(a[2]), t(b[1]), t(b[2]) }'
-}
-has_targets() { [ -n "${LAT_READ:-}${LAT_WRITE:-}" ]; }
-# verdict <test> <wr_avg> <wr_p99> <rd_avg> <rd_p99> <client_cpu_pct>
-#   client = the load generators were the limit, slo = a latency target was missed, ok
-verdict() {
-  # shellcheck disable=SC2046
-  awk -v wa="$2" -v wp="$3" -v ra="$4" -v rp="$5" -v c="$6" -v cm="${CLIENT_CPU_MAX:-80}" -v t="$(targets "$1")" '
-    function over(v, lim) { return (v!="-" && v!="" && lim!="-" && v+0 > lim+0) }
-    BEGIN { split(t, m, " ")
-    if (c!="-" && c!="" && c+0>=cm+0) print "client"
-    else if (over(ra,m[1]) || over(rp,m[2]) || over(wa,m[3]) || over(wp,m[4])) print "slo"
-    else print "ok" }'
-}
-slo_text() {   # slo_text <test>
-  has_targets || { echo "no latency target set (LAT_READ / LAT_WRITE = avg/p99 in ms)"; return; }
-  # shellcheck disable=SC2046
-  set -- $(targets "$1") "$1"
-  local r="" w=""
-  [ "$1" != - ] && r="avg <= $1"; [ "$2" != - ] && r="${r:+$r, }p99 <= $2"
-  [ "$3" != - ] && w="avg <= $3"; [ "$4" != - ] && w="${w:+$w, }p99 <= $4"
-  echo "read ${r:-no target}; write ${w:-no target} (ms)"
-}
-
-[ $# -ge 2 ] || die "usage: run.sh <nfs|xfs|raw-block|s3> <test-id> [KEY=VALUE ...]"
+[ $# -ge 2 ] || die "usage: run.sh <nfs|xfs|raw-block|s3> <test-id> [KEY=VALUE ...] (use --help for options)"
 PROTO=$1; TEST=$2; shift 2
 for kv in "$@"; do
   [[ $kv == *=* ]] || die "arguments must be KEY=VALUE, got '$kv'"
   export "${kv?}"
 done
 [ -f "$BENCH_DIR/$PROTO/profile.env" ] || die "unknown protocol '$PROTO'"
+
+load_profile run
+: "${PLAN:=0}"
+if [ -n "${MATRIX_PLAN:-}" ]; then
+  case "$MATRIX_PLAN" in 0|1) ;; *) die "MATRIX_PLAN must be 0 or 1, got '$MATRIX_PLAN'" ;; esac
+  if [ "$MATRIX_PLAN" = 1 ]; then PLAN=1; PLAN_VIA_MATRIX=1; fi
+fi
+case "$PLAN" in 0|1) ;; *) die "PLAN must be 0 or 1, got '$PLAN'" ;; esac
 USER_THREADS=${THREADS:-}; USER_BS=${BS:-}; USER_IODEPTH=${IODEPTH:-}; USER_DURATION=${DURATION:-}
-command -v kubectl >/dev/null || die "kubectl not found"
-command -v helm >/dev/null || die "helm not found"
-
-# ---------------------------------------------------------------- defaults ---
-# Global defaults (protocol profile and per-test defaults come on top; KEY=VALUE always wins).
-: "${NAMESPACE:=elbencho-bench}"
-: "${RELEASE_PREFIX:=eb}"
-: "${CHART:=$REPO_DIR/charts/elbencho}"
-: "${IMAGE_REPO:=}"            # default: chart default (rafmoshe2500/elbencho, see ../Dockerfile)
-: "${IMAGE_TAG:=}"             # default: chart default (v<appVersion>)
-[ "$TEST" = 17 ] && : "${PODS:=auto}"   # find-max: load generators on every node unless told otherwise
-: "${PODS:=2}"                 # number of elbencho daemons (load generators); auto = PODS_PER_NODE on every node
-: "${PODS_PER_NODE:=1}"        # PODS=auto: daemons per node
-: "${TOLERATE_ALL:=}"          # 1 = tolerate every node taint (control plane...). Default: 1 with PODS=auto, else 0
-: "${SPREAD:=preferred}"       # spread daemons over nodes: preferred | required | even | none
-: "${NODE_SELECTOR:=}"         # e.g. "node-role/bench=true" (key=value)
-: "${CPU:=}"                   # cpu request per daemon pod, e.g. "8"; auto = CPU_SHARE % of the free CPU of the
-                               # weakest node, divided between its daemons; none = no request (default with PODS=auto: auto)
-: "${CPU_SHARE:=80}"           # CPU=auto: percent of a node's free CPU given to its daemons
-: "${CPU_LIMIT:=0}"            # 1 = cpu limit = request (Guaranteed QoS / static CPU manager). 0 = request only:
-                               #     no CFS throttling, which would show up as storage latency
-: "${MEMORY:=}"                # memory request+limit per daemon, e.g. "16Gi"
-: "${CLIENT_CPU:=1}"           # 1 = measure the CPU the daemons used in every measured phase (cgroup counters)
-: "${CLIENT_CPU_MAX:=80}"      # busiest daemon above this % of its CPU -> the result is client-limited
-# Latency targets in ms, "avg/p99", for the verdict of every run and where test 17 stops:
-#   LAT_READ  LAT_WRITE   (defaults per protocol in profile.env; TPUT_LAT_FACTOR multiplies them for 03 04 07)
-# Dataset (all protocols): DATASET_SIZE = total size of all pods together. The number of files / objects per
-#   thread follows from it and the file / object size (FILE_SIZE, OBJ_SIZE). Defaults in profile.env / below.
-: "${IOPS_COVER_MIN:=20}"      # IOPS tests: warn when the random IO goes through the dataset faster than this (min)
-: "${DATASET_SIZE:=}"          # total dataset; default: nfs/xfs/raw-block 4t, S3 16g (IOPS, mixes) / 4t (throughput)
-: "${PREPARE:=auto}"           # dataset creation before read/mixed tests: auto | always | never
-: "${KEEP:=1}"                 # 1 = keep the deployment for the next test (see cleanup.sh)
-: "${LIVE:=1}"                 # 1 = live progress lines during the run
-: "${LAT:=1}"                  # 1 = latency + percentiles (p99, p99.9, p99.99)
-: "${EXTRA_ARGS:=}"            # extra elbencho args for the measured phases
-: "${HELM_ARGS:=}"             # extra helm args, e.g. "--set tolerations[0].operator=Exists"
-: "${RESULTS_DIR:=$BENCH_DIR/results}"
-[[ $TEST == 18 || $TEST == pgd ]] && : "${WAIT_TIMEOUT:=30m}"   # the matrix goes up to 1024 pods
-: "${WAIT_TIMEOUT:=10m}"
-: "${STORAGE_CACHE:=}"         # cache of the storage system (controllers DRAM/NVRAM + SSD cache), e.g. 512g
-: "${CACHE_FACTOR:=2}"         # the dataset should be at least CACHE_FACTOR x STORAGE_CACHE
-: "${CACHE_CHECK:=warn}"       # warn | fail | off
-: "${BLOCKVARPCT:=}"           # % of every written block refilled with random data (elbencho default 100 =
-                               # incompressible). Lower = compressible/dedupable data, e.g. 50
-: "${DETACH:=1}"               # 1 = benchmarks run detached in the controller pod and survive a lost
-                               #     kubectl connection (VPN/SSH drop); output is polled every POLL s
-: "${POLL:=5}"
-: "${AIO:=auto}"              # async IO (libaio, used when IODEPTH > 1) on nfs/xfs/raw-block:
-                               #   auto   = check once in a pod; if the cluster blocks it (seccomp), emulate it
-                               #   emulate= never use libaio: THREADS x IODEPTH threads with IODEPTH=1
-                               #   native = no check, no fallback (fails if libaio is blocked)
-: "${AIO_MAX_THREADS:=1024}"   # cap for the emulated thread count
-: "${RECONNECT_TIMEOUT:=3600}" # give up after this many seconds without a working connection
-: "${START_DELAY:=auto}"       # two runs at once (S3 05-07, test 14 CKPT_MODE=async): seconds until their common
-                               # start. auto = time their setup with a dry run first (see eb_pair)
-
-# shellcheck disable=SC1090
-source "$BENCH_DIR/$PROTO/profile.env"
-for v in LAT_AVG_MAX LAT_P99_MAX LAT_READ_AVG_MAX LAT_READ_P99_MAX LAT_WRITE_AVG_MAX LAT_WRITE_P99_MAX \
-         TPUT_DATASET EXPECTED_IOPS TPUT_OBJ_SIZE TPUT_OBJECTS RANGE_OBJ_SIZE RANGE_OBJECTS OBJECTS MIX_OBJECTS \
-         SWEEP_FILE_SIZE SWEEP_DEV_SIZE SWEEP_OBJECTS; do
-  [ -z "${!v+x}" ] || die "$v was replaced: latency targets are LAT_READ=avg/p99 and LAT_WRITE=avg/p99 (e.g. LAT_WRITE=2/10); datasets are DATASET_SIZE (+ FILE_SIZE / OBJ_SIZE), sweeps SWEEP_DATASET_SIZE. See benchmarks/README.md"
-done
-: "${LAT_READ=}"; : "${LAT_WRITE=}"
-for v in LAT_READ LAT_WRITE; do
-  [[ ${!v} =~ ^(([0-9.]+|-)(/([0-9.]+|-))?)?$ ]] || die "$v must be avg/p99 in ms, e.g. 2/5 (or -/5 for p99 only), got '${!v}'"
-done
-: "${TPUT_LAT_FACTOR:=10}"
-
-case "$PROTO" in
-  nfs|xfs) FAMILY=file ;;
-  raw-block) FAMILY=block ;;
-  s3) FAMILY=s3 ;;
-esac
-
-# ------------------------------------------------------------ test catalog ---
-# name | layout (multi = every daemon on its own volume/buckets, single = one shared PVC/bucket)
-case "$TEST" in
-  01) TNAME=write-iops ;;          02) TNAME=read-iops ;;
-  03) TNAME=write-throughput ;;    04) TNAME=read-throughput ;;
-  05) TNAME=mix70-32k-128k ;;      06) TNAME=mix70-4k ;;
-  07) TNAME=mix70-256k-1m ;;
-  08) TNAME=single-target-read-iops ;;  09) TNAME=single-target-write-iops ;;
-  10) TNAME=latency-qd1 ;;         11) TNAME=metadata ;;
-  12) TNAME=scaling-sweep ;;
-  13) die "test 13 is now part of test 12: ./12-scaling-sweep.sh SWEEP_PODS=<pods> SWEEP_IODEPTH=\"1 2 4 8 16 32 64 128\"" ;;
-  14) TNAME=ai-training ;;         15) TNAME=ai-inference ;;
-  16) TNAME=range-read ;;
-  17) TNAME=find-max ;;
-  18) TNAME=put-get-delete-matrix ;;
-  pgd) TNAME=put-get-delete ;;      # one cell of test 18 (PODS, THREADS, OBJ_CLASS); test 18 runs it per cell
-  deploy) TNAME=deploy ;;           # only deploy the daemons + controller, for elbencho runs by hand
-  *) die "unknown test id '$TEST'" ;;
-esac
-case "$TEST" in
-  11) [ "$FAMILY" != block ] || die "test 11 (metadata) needs a filesystem - not available for raw-block" ;;
-  14|15) [ "$PROTO" = nfs ] || [ "$PROTO" = s3 ] || die "tests 14/15 (AI) are for nfs and s3 (shared datasets)" ;;
-  16) [ "$FAMILY" = s3 ] || die "test 16 (range reads in large objects) is for s3" ;;
-  18|pgd) [ "$FAMILY" = s3 ] || die "test 18 (PUT / GET / DELETE matrix) is for s3" ;;
-esac
-# AI tests: one dataset shared by all pods (like a real training cluster / inference fleet)
-LAYOUT=multi; [[ $TEST == 08 || $TEST == 09 || $TEST == 14 || $TEST == 15 ]] && LAYOUT=single
-
-# Per-test defaults
-case "$TEST" in
-  01|02|08|09) : "${BS:=4k}"; : "${THREADS:=16}"; : "${IODEPTH:=16}" ;;
-  03|04)       : "${BS:=1m}"; : "${THREADS:=8}";  : "${IODEPTH:=4}" ;;
-  05)          : "${BS_MIX:=32k:1,64k:1,128k:1}";  : "${THREADS:=16}"; : "${IODEPTH:=8}" ;;
-  06)          : "${BS_MIX:=$MIX_SMALL_DEFAULT}";  : "${THREADS:=16}"; : "${IODEPTH:=16}" ;;
-  07)          : "${BS_MIX:=256k:1,512k:1,1m:1}";  : "${THREADS:=8}";  : "${IODEPTH:=4}" ;;
-  10)          : "${BS:=4k}"; THREADS=${LAT_THREADS:-1}; IODEPTH=${LAT_IODEPTH:-1} ;;  # always QD1 unless LAT_*
-  11)          : "${THREADS:=16}"; : "${IODEPTH:=1}" ;;
-esac
-: "${READ_PCT:=70}"
-# S3: concurrency comes from threads (one request in flight per thread by default) and the
-# "block" of the IOPS tests is the object size; throughput tests use 16 MiB multipart parts.
-if [ "$FAMILY" = s3 ]; then
-  case "$TEST" in
-    01|02|08|09) THREADS=${USER_THREADS:-32}; IODEPTH=1; OBJ_SIZE=${USER_BS:-${OBJ_SIZE:-4k}}; BS=$OBJ_SIZE   # BS = OBJ_SIZE here
-                 # verified with elbencho 3.3-3: one PUT/GET per object is always synchronous, --iodepth changes nothing
-                 [ "${USER_IODEPTH:-1}" = 1 ] || warn "IODEPTH has no effect on S3 whole-object requests (concurrency = PODS x THREADS) - using IODEPTH=1; raise THREADS instead" ;;
-    03|04)       THREADS=${USER_THREADS:-16}; IODEPTH=${USER_IODEPTH:-1}; BS=${USER_BS:-16m}; : "${OBJ_SIZE:=256m}" ;;
-    05|06|07)    THREADS=${USER_THREADS:-20} ;;
-    16)          THREADS=${USER_THREADS:-16}; IODEPTH=${USER_IODEPTH:-1}; : "${OBJ_SIZE:=256m}" ;;
-    pgd)         THREADS=${USER_THREADS:-8}; IODEPTH=1; : "${OBJ_CLASS:=large}"
-                 case "$OBJ_CLASS" in large|small) ;; *) die "OBJ_CLASS must be large or small, got '$OBJ_CLASS'" ;; esac
-                 [ "$LAT" = 1 ] || { warn "test 18 measures latency: LAT=1"; LAT=1; } ;;
-  esac
+if [ "$PLAN" != 1 ]; then
+  command -v kubectl >/dev/null || die "kubectl not found"
+  command -v helm >/dev/null || die "helm not found"
 fi
 
-# ----------------------------------------- S3 PUT / GET / DELETE matrix (18) ---
-# Every cell of PODS x THREADS x object class runs three tests on one set of objects: PUT (every object once),
-# GET (every object once), DELETE (every object once). Object sizes are uniformly random within the range of
-# the class; one object = one S3 request (multipart parts must be >= 5 MiB, so a 1-4 MiB "block" is the whole
-# object). Objects per cell = <class>_OBJS per thread x PODS x THREADS, at least <class>_MIN, at most
-# <class>_MAX (and at least one per thread).
-: "${MATRIX_LARGE:=1m-4m}"        # object size range of the "large" class
-: "${MATRIX_SMALL:=3k-4k}"        # object size range of the "small" class
-: "${MATRIX_LARGE_OBJS:=10}";  : "${MATRIX_LARGE_MIN:=500}";  : "${MATRIX_LARGE_MAX:=100000}"
-: "${MATRIX_SMALL_OBJS:=50}";  : "${MATRIX_SMALL_MIN:=5000}"; : "${MATRIX_SMALL_MAX:=300000}"
-# time  = PUT and GET loop over the object set for DURATION s each (default 600), DELETE removes the set (at most DURATION s)
-# count = every phase handles every object exactly once, as long as that takes
-: "${MATRIX_MODE:=time}"
-case "$MATRIX_MODE" in time|count) ;; *) die "MATRIX_MODE must be time or count, got '$MATRIX_MODE'" ;; esac
-# per-cell = PUT -> GET -> DELETE per cell (default; only one cell's objects live in S3 at a time)
-# end      = PUT -> GET for every cell first (zero deletes during the sweep, so deletion GC cannot affect PUT/GET),
-#            then measured DELETE for every cell at the end (reverse pod order so the StatefulSet only scales down)
-: "${MATRIX_DELETE:=per-cell}"
-case "$MATRIX_DELETE" in per-cell|end) ;; *) die "MATRIX_DELETE must be per-cell or end, got '$MATRIX_DELETE'" ;; esac
-: "${PGD_PHASES:=all}"
-case "$PGD_PHASES" in all|put-get|delete) ;; *) die "PGD_PHASES must be all, put-get or delete, got '$PGD_PHASES'" ;; esac
-: "${MATRIX_SEED:=42}"
-if [[ $TEST == 18 || $TEST == pgd ]]; then
-  : "${DURATION:=600}"         # 10 min per measured run (the default DURATION of the other tests is 300)
-  [ "$DURATION" -ge 1 ] 2>/dev/null || die "DURATION must be seconds >= 1, got '$DURATION'"
-fi
-pgd_range() {   # pgd_range <large|small> -> "min max" object size in bytes
-  local r lo hi
-  case "$1" in large) r=$MATRIX_LARGE ;; small) r=$MATRIX_SMALL ;; *) die "object class must be large or small, got '$1'" ;; esac
-  [[ $r =~ ^[0-9.]+[kKmMgG]?[iI]?[bB]?-[0-9.]+[kKmMgG]?[iI]?[bB]?$ ]] || die "object size range must be <min>-<max>, e.g. 1m-4m, got '$r'"
-  lo=$(to_bytes "${r%%-*}"); hi=$(to_bytes "${r#*-}")
-  [ "$lo" -ge 1 ] && [ "$hi" -ge "$lo" ] || die "object size range '$r': min must be >= 1 byte and <= max"
-  echo "$lo $hi"
-}
-pgd_objects() {   # pgd_objects <large|small> <pods> <threads> -> objects of the cell
-  local per min max w f
-  case "$1" in
-    large) per=$MATRIX_LARGE_OBJS min=$MATRIX_LARGE_MIN max=$MATRIX_LARGE_MAX ;;
-    small) per=$MATRIX_SMALL_OBJS min=$MATRIX_SMALL_MIN max=$MATRIX_SMALL_MAX ;;
-  esac
-  w=$(( $2 * $3 )); f=$(( w * per ))
-  [ "$f" -ge "$min" ] || f=$min; [ "$f" -le "$max" ] || f=$max; [ "$f" -ge "$w" ] || f=$w
-  echo "$f"
-}
-# One row per test (= operation of a cell) in the matrix CSV. Latencies in ms:
-#   lat_*   per object, the whole operation as the application sees it (elbencho "Objects latency")
-#   clat_*  per S3 request: completion latency from sending the request to the end of the response (elbencho
-#           "IO latency"; DELETE has one request per object and elbencho measures it once: clat = lat)
-#   storage_lat_*  the storage system's own latency (STORAGE_LAT_CMD or Prometheus, see README); empty if not set
-#   client_cpu_util_pct  CPU use of the load generator nodes during the phase (elbencho --cpu, /proc/stat)
-#   pod_cpu_*  CPU the elbencho containers used themselves (cgroup counters, see cpu_end)
-MATRIX_HDR="test_no,matrix_id,operation,size_class,object_size_range,pods,threads_per_pod,total_threads,run_mode,dataset_objects,objects,total_mib,avg_object_kib,elapsed_s,ops_per_s,mib_per_s,lat_avg_ms,lat_min_ms,lat_max_ms,lat_p50_ms,lat_p90_ms,lat_p99_ms,lat_p99_9_ms,clat_avg_ms,clat_min_ms,clat_max_ms,clat_p50_ms,clat_p90_ms,clat_p99_ms,clat_p99_9_ms,storage_lat_avg_ms,storage_lat_p50_ms,storage_lat_p90_ms,storage_lat_p99_ms,client_cpu_util_pct,pod_cpu_avg_cores,pod_cpu_busiest_cores,pod_cpu_busiest_pct,pod_cpu_throttled_pct,verdict,start_utc,end_utc,run_dir"
-matrix_row() {   # matrix_row key=value ... -> one CSV line in MATRIX_HDR order (missing keys stay empty)
-  awk -v hdr="$MATRIX_HDR" 'BEGIN { for (i = 1; i < ARGC; i++) { k = ARGV[i]; sub(/=.*/, "", k); val[k] = substr(ARGV[i], length(k) + 2) }
-    n = split(hdr, h, ","); for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? "," : ""), val[h[i]]; printf "\n" }' "$@"
-}
-
+init_global_defaults
+init_protocol_and_test
 if [ "$TEST" = 18 ]; then
-  : "${MATRIX_PODS:=1 4 16 64 256 1024}"
-  : "${MATRIX_THREADS:=1 2 4 8 16 32}"
-  : "${MATRIX_SIZES:=large small}"
-  : "${CONTINUE:=1}"             # 1 = go on with the next cell after a failed one (its rows say "failed")
-  mkdir -p "$RESULTS_DIR"
-  if [ -n "${MATRIX_RESUME:-}" ]; then
-    MATRIX_ID=$(basename "${MATRIX_RESUME%.csv}")
-    [ -f "$RESULTS_DIR/$MATRIX_ID.csv" ] && [ -f "$RESULTS_DIR/$MATRIX_ID.grid" ] || die "MATRIX_RESUME: $RESULTS_DIR/$MATRIX_ID.csv / .grid not found"
-    # shellcheck disable=SC1090
-    source "$RESULTS_DIR/$MATRIX_ID.grid"   # the grid of the first run: the test numbers depend on it
-    if [ "$MATRIX_DELETE" = end ]; then
-      log "resuming $MATRIX_ID (delete at end): completed PUT/GET and DELETE phases are skipped, the others run (again)"
-    else
-      log "resuming $MATRIX_ID: cells with all three results are skipped, the others run (again)"
-    fi
-  else
-    MATRIX_ID=matrix-$(date +%Y%m%d-%H%M%S)${MATRIX_TAG:+-$MATRIX_TAG}
-  fi
-  for x in $MATRIX_PODS $MATRIX_THREADS; do [ "$x" -ge 1 ] 2>/dev/null || die "MATRIX_PODS / MATRIX_THREADS must be numbers >= 1, got '$x'"; done
-  for x in $MATRIX_SIZES; do pgd_range "$x" >/dev/null; done
-  for v in MATRIX_LARGE_OBJS MATRIX_LARGE_MIN MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX; do
-    [ "${!v}" -ge 1 ] 2>/dev/null || die "$v must be a number >= 1, got '${!v}'"
-  done
-  MATRIX_CSV="$RESULTS_DIR/$MATRIX_ID.csv"
-  export MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX
-  if [ -z "${MATRIX_RESUME:-}" ]; then
-    for v in MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_PODS MATRIX_THREADS MATRIX_SIZES MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN \
-             MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX; do printf '%s=%q\n' "$v" "${!v}"; done > "$RESULTS_DIR/$MATRIX_ID.grid"
-    echo "$MATRIX_HDR" > "$MATRIX_CSV"
-  fi
-  ncell=0; for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do ncell=$((ncell + 1)); done; done; done
-  total=$((ncell * 3))
-  rev_pods=""; for p in $MATRIX_PODS; do rev_pods="$p${rev_pods:+ $rev_pods}"; done
-  step=$([ "$MATRIX_DELETE" = end ] && echo 2 || echo 3)
-  # the plan: objects and data per cell. elbencho uploads the object list (treefile) to every pod before each
-  # phase, so its size x PODS is what the controller pod sends per phase
-  {
-    printf '%-9s %-6s %5s %7s %8s %9s %10s %18s\n' tests class pods threads objects obj/thr data "treefile x pods"
-    n=0; tobj=0; tdata=0
-    for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do
-      read -r lo hi <<< "$(pgd_range "$s")"
-      for t in $MATRIX_THREADS; do
-        f=$(pgd_objects "$s" "$p" "$t"); d=$(( f * (lo + hi) / 2 )); tobj=$((tobj + f)); tdata=$((tdata + d))
-        printf '%-9s %-6s %5s %7s %8s %9s %10s %18s\n' "$((n + 1))-$((n + step))" "$s" "$p" "$t" "$f" "$((f / (p * t)))" \
-          "$(hr "$d")" "$(hr $((f * 24))) x $p"
-        n=$((n + step))
-      done
-    done; done
-    if [ "$MATRIX_DELETE" = end ]; then
-      echo "$total tests ($ncell cells: Pass 1 = PUT / GET tests 1-$((ncell * 2)), Pass 2 = DELETE tests $((ncell * 2 + 1))-$total in reverse pod order: $rev_pods)."
-      echo "Object sets of all cells: $tobj objects, $(hr "$tdata") — ALL stay in S3 simultaneously until Pass 2 deletes them."
-    elif [ "$MATRIX_MODE" = time ]; then
-      echo "$total tests ($ncell cells x PUT / GET / DELETE). Object sets of all cells: $tobj objects, $(hr "$tdata") (each written once, then PUT overwrites it for ${DURATION}s; each cell deletes its set)."
-    else
-      echo "$total tests ($ncell cells x PUT / GET / DELETE): $tobj objects, $(hr "$tdata") written in total (each cell deletes its objects)."
-    fi
-    echo "Sizes: large = $MATRIX_LARGE, small = $MATRIX_SMALL (uniformly random per object; one object = one request)."
-    if [ "$MATRIX_MODE" = time ]; then
-      echo "Mode time: PUT and GET run ${DURATION}s each, DELETE removes the objects of the cell (at most ${DURATION}s)."
-      echo "Measured time: $(awk -v c="$ncell" -v d="$DURATION" 'BEGIN { printf "%.1f h for PUT + GET, up to %.1f h more for DELETE", c * 2 * d / 3600, c * d / 3600 }') (+ writing each set once, deploys)."
-    else
-      echo "Mode count: every phase handles every object of its cell once; the time depends on the storage."
-    fi
-  } | tee "$RESULTS_DIR/$MATRIX_ID.plan"
-  [ "${MATRIX_PLAN:-0}" = 1 ] && { log "MATRIX_PLAN=1: plan only, nothing was run"; exit 0; }
-  nfail=0
-  if [ "$MATRIX_DELETE" = per-cell ]; then
-    cell_rows() { awk -F, -v a="$1" 'NR > 1 && $1 > a && $1 <= a + 3' "$MATRIX_CSV"; }   # the 3 rows of the cell after test a
-    n=0
-    for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
-      base=$n; n=$((n + 3))
-      if [ -n "${MATRIX_RESUME:-}" ]; then
-        rows=$(cell_rows "$base")
-        if [ "$(printf '%s\n' "$rows" | grep -c .)" = 3 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
-        awk -F, -v a="$base" 'NR == 1 || !($1 > a && $1 <= a + 3)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
-      fi
-      log "matrix: tests $((base + 1))-$((base + 3)) of $total: PUT / GET / DELETE of $s objects ($(
-        [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
-      rc=0
-      "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
-        MATRIX_SEQ="$base" PGD_PHASES=all KEEP=1 || rc=$?
-      k=0
-      for op in PUT GET DELETE; do   # a cell that died before its rows were written: "failed" rows
-        k=$((k + 1))
-        awk -F, -v x=$((base + k)) 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV" && continue
-        matrix_row test_no=$((base + k)) matrix_id="$MATRIX_ID" operation=$op size_class="$s" pods="$p" threads_per_pod="$t" \
-          object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
-      done
-      if [ "$rc" != 0 ]; then
-        nfail=$((nfail + 1)); warn "matrix: cell PODS=$p THREADS=$t $s failed (exit $rc)"
-        [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; break 3; }
-      fi
-    done; done; done
-  else
-    # MATRIX_DELETE=end: Pass 1 runs PUT + GET for every cell (zero deletes), Pass 2 runs measured DELETE for every cell
-    log "matrix: pass 1/2 — PUT / GET for all $ncell cells (tests 1-$((ncell * 2)); no deletes until pass 2)"
-    n=0; stop=0
-    for p in $MATRIX_PODS; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
-      base=$n; n=$((n + 2))
-      if [ -n "${MATRIX_RESUME:-}" ]; then
-        rows=$(awk -F, -v a="$base" 'NR > 1 && $1 > a && $1 <= a + 2' "$MATRIX_CSV")
-        if [ "$(printf '%s\n' "$rows" | grep -c .)" = 2 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
-        awk -F, -v a="$base" 'NR == 1 || !($1 > a && $1 <= a + 2)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
-        # Rerunning PUT/GET recreates this cell's objects, so drop any prior DELETE row so Pass 2 deletes them again
-        awk -F, -v s="$s" -v p="$p" -v t="$t" 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; print; next }
-          !($(h["operation"]) == "DELETE" && $(h["size_class"]) == s && $(h["pods"]) == p && $(h["threads_per_pod"]) == t)' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
-      fi
-      log "matrix: tests $((base + 1))-$((base + 2)) of $total: PUT / GET of $s objects ($(
-        [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
-      rc=0
-      "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
-        MATRIX_SEQ="$base" PGD_PHASES=put-get KEEP=1 || rc=$?
-      k=0
-      for op in PUT GET; do
-        k=$((k + 1))
-        awk -F, -v x=$((base + k)) 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV" && continue
-        matrix_row test_no=$((base + k)) matrix_id="$MATRIX_ID" operation=$op size_class="$s" pods="$p" threads_per_pod="$t" \
-          object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
-      done
-      if [ "$rc" != 0 ]; then
-        nfail=$((nfail + 1)); warn "matrix: PUT/GET cell PODS=$p THREADS=$t $s failed (exit $rc)"
-        [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; stop=1; break 3; }
-      fi
-    done; done; done
-    if [ "$stop" = 0 ]; then
-      log "matrix: pass 2/2 — DELETE for all $ncell cells (tests $((ncell * 2 + 1))-$total, pod order: $rev_pods)"
-      n=$((ncell * 2))
-      for p in $rev_pods; do for s in $MATRIX_SIZES; do for t in $MATRIX_THREADS; do
-        base=$n; n=$((n + 1))
-        if [ -n "${MATRIX_RESUME:-}" ]; then
-          rows=$(awk -F, -v x="$n" 'NR > 1 && $1 == x' "$MATRIX_CSV")
-          if [ "$(printf '%s\n' "$rows" | grep -c .)" = 1 ] && ! printf '%s\n' "$rows" | grep -q ',failed,'; then continue; fi
-          awk -F, -v x="$n" 'NR == 1 || $1 != x' "$MATRIX_CSV" > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
-        fi
-        # Only measure DELETE if this cell's PUT succeeded (otherwise the object set is missing or incomplete)
-        if ! awk -F, -v s="$s" -v p="$p" -v t="$t" 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next }
-            $(h["operation"]) == "PUT" && $(h["size_class"]) == s && $(h["pods"]) == p && $(h["threads_per_pod"]) == t && $(h["verdict"]) != "failed" { ok = 1 }
-            END { exit !ok }' "$MATRIX_CSV"; then
-          warn "matrix: test $n of $total: skipping measured DELETE of $s PODS=$p THREADS=$t (its PUT phase failed)"
-          matrix_row test_no="$n" matrix_id="$MATRIX_ID" operation=DELETE size_class="$s" pods="$p" threads_per_pod="$t" \
-            object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
-          continue
-        fi
-        log "matrix: test $n of $total: DELETE of $s objects ($(
-          [ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")), PODS=$p THREADS=$t"
-        rc=0
-        "$0" "$PROTO" pgd PODS="$p" THREADS="$t" OBJ_CLASS="$s" MATRIX_ID="$MATRIX_ID" MATRIX_CSV="$MATRIX_CSV" \
-          MATRIX_SEQ="$base" PGD_PHASES=delete KEEP=1 || rc=$?
-        if ! awk -F, -v x="$n" 'NR > 1 && $1 == x { f = 1 } END { exit !f }' "$MATRIX_CSV"; then
-          matrix_row test_no="$n" matrix_id="$MATRIX_ID" operation=DELETE size_class="$s" pods="$p" threads_per_pod="$t" \
-            object_size_range="$([ "$s" = large ] && echo "$MATRIX_LARGE" || echo "$MATRIX_SMALL")" total_threads=$((p * t)) run_mode="$MATRIX_MODE" dataset_objects="$(pgd_objects "$s" "$p" "$t")" verdict=failed >> "$MATRIX_CSV"
-        fi
-        if [ "$rc" != 0 ]; then
-          nfail=$((nfail + 1)); warn "matrix: DELETE cell PODS=$p THREADS=$t $s failed (exit $rc)"
-          [ "$CONTINUE" = 1 ] || { warn "CONTINUE=0: stopping the matrix"; break 3; }
-        fi
-      done; done; done
-    fi
-  fi
-  # results in run order (test_no), one line per test
-  sort -t, -k1,1n "$MATRIX_CSV" | awk 'NR == 1 || $0 !~ /^test_no,/' > "$MATRIX_CSV.tmp" && mv "$MATRIX_CSV.tmp" "$MATRIX_CSV"
-  {
-    awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i
-        printf "%-5s %-6s %-5s %5s %4s %10s %8s %9s %9s %9s %9s %9s %9s %8s %5s  %s\n", "test", "op", "class", "pods", "thr", "ops/s", "MiB/s", "lat_avg", "lat_p50", "lat_p90", "lat_p99", "clat_p50", "clat_p99", "stor_avg", "cpu%", "verdict"; next }
-      function f(k) { return ($(h[k]) == "") ? "-" : $(h[k]) }
-      { printf "%-5s %-6s %-5s %5s %4s %10s %8s %9s %9s %9s %9s %9s %9s %8s %5s  %s\n", f("test_no"), f("operation"), f("size_class"), f("pods"),
-          f("threads_per_pod"), f("ops_per_s"), f("mib_per_s"), f("lat_avg_ms"), f("lat_p50_ms"), f("lat_p90_ms"), f("lat_p99_ms"),
-          f("clat_p50_ms"), f("clat_p99_ms"), f("storage_lat_avg_ms"), f("pod_cpu_busiest_pct"), f("verdict") }' "$MATRIX_CSV"
-    echo "(latencies in ms; cpu% = busiest load generator pod)"
-    [ "$nfail" = 0 ] || echo "$nfail cell(s) failed: rerun only those with MATRIX_RESUME=$MATRIX_ID"
-  } | tee "$RESULTS_DIR/$MATRIX_ID.txt"
-  log "matrix CSV: $MATRIX_CSV"
-  if [ "${KEEP:-1}" = 1 ]; then
-    log "the daemons stay deployed (KEEP=1); remove them with: ./benchmarks/cleanup.sh s3"
-  else
-    "$BENCH_DIR/cleanup.sh" "$PROTO" "RELEASES=$RELEASE_PREFIX-s3" "NAMESPACE=$NAMESPACE" >/dev/null
-  fi
-  [ "$nfail" = 0 ] || exit 1
+  run_matrix
   exit 0
 fi
-: "${DURATION:=300}"           # seconds per timed phase (5 min: past write caches, steadier numbers)
+validate_params
 
-# ------------------------------------------------------- sweeps (12, 17) ---
-# 12: sweep over pods / threads / iodepth / nconnect / dataset size (any combination, every step runs),
-# 17: find-max = load ladder (S3: THREADS, files/block: IODEPTH) that stops at the latency target,
-#     when the result stops growing, or when the load generators themselves are the limit.
+# Multi-run dispatchers (repeats, sweeps 12/17, latency curve 19).
+if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && ! [[ $TEST =~ ^(0[1-9]|1[0-27]|16)$ ]]; then
+  warn "REPEATS=$REPEATS applies to tests 01-11, 16 and the sweeps 12/17 (test 19: one run per load) - test $TEST runs once"
+fi
+if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && [[ $TEST =~ ^(0[1-9]|1[0-16])$ ]]; then
+  run_repeats
+  exit 0
+fi
 if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
-  : "${SWEEP_TEST:=02}"; : "${SWEEP_THREADS:=}"
-  case "$TEST" in
-    12) : "${SWEEP_PODS:=1 2 4 8}"; : "${SWEEP_IODEPTH:=}" ;;
-    17) : "${SWEEP_PODS:=$PODS}"; : "${FIND_STOP:=1}"
-        if [ -z "$SWEEP_THREADS${SWEEP_IODEPTH:-}" ]; then
-          if [ "$FAMILY" = s3 ]; then
-            case "$SWEEP_TEST" in 03|04|16) SWEEP_THREADS="2 4 8 16 32 64" ;; *) SWEEP_THREADS="8 16 32 64 128 256" ;; esac
-          else
-            case "$SWEEP_TEST" in 03|04|07) SWEEP_IODEPTH="1 2 4 8 16 32" ;; *) SWEEP_IODEPTH="1 2 4 8 16 32 64 128" ;; esac
-          fi
-        fi
-        : "${SWEEP_IODEPTH:=}" ;;
-  esac
-  : "${FIND_STOP:=0}"            # 1 = stop a ladder at the first step that misses the target / is client-limited / is flat
-  : "${MIN_GAIN:=3}"             # a step that gains less than this % over the best so far counts as flat
-  : "${SWEEP_NCONNECT:=}"        # nfs only, e.g. "1 4 8 16"
-  case "$SWEEP_TEST" in 03|04) : "${SWEEP_METRIC:=mibs}" ;; *) : "${SWEEP_METRIC:=ops}" ;; esac
-  : "${SWEEP_DATASET_SIZE:=}"    # total dataset sizes, e.g. "100g 400g 1600g": where the storage cache ends
-  case "$SWEEP_TEST" in 12|13|14|15|17) die "SWEEP_TEST must be one of 01..11, 16" ;; esac
-  [ -z "$SWEEP_IODEPTH" ] || [ "$SWEEP_TEST" != 10 ] || die "test 10 is fixed at QD1 - sweep another test"
-  SWEEP_ID=sweep-$(date +%Y%m%d-%H%M%S)${SWEEP_TAG:+-$SWEEP_TAG}
-  # one dataset for all steps: sized for the largest pod count (fewer pods use a part of it), so that a pod
-  # sweep does not prepare (and for xfs / raw-block: create volumes) again at every step
-  if [ "$FAMILY" != s3 ] && [ -z "${DATASET_PODS:-}" ]; then
-    DATASET_PODS=$(printf '%s\n' $SWEEP_PODS | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
-    [ -n "$DATASET_PODS" ] && [ "$(printf '%s\n' $SWEEP_PODS | sort -u | wc -l)" -gt 1 ] && export DATASET_PODS || DATASET_PODS=""
-  fi
-  # S3 read tests: prepare once, for the highest thread count of the ladder (fewer threads read a part of it)
-  if [ "$FAMILY" = s3 ] && [ -n "$SWEEP_THREADS" ] && [[ $SWEEP_TEST =~ ^(02|04|08|16)$ ]]; then
-    PREP_MIN_THREADS=$(printf '%s\n' $SWEEP_THREADS | sort -n | tail -1); export PREP_MIN_THREADS
-  fi
-  mkdir -p "$RESULTS_DIR"
-  STEPS="$RESULTS_DIR/$SWEEP_ID.tsv"; : > "$STEPS"
-  last_dir() { [ -f "$RESULTS_DIR/summary.csv" ] && awk -F, -v id="$SWEEP_ID" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $(h["sweep_id"])==id{d=$(h["run_dir"])} END{print d}' "$RESULTS_DIR/summary.csv"; }
-  prev_dir=""; why=""
-  for p in $SWEEP_PODS; do
-    for n in ${SWEEP_NCONNECT:-_}; do
-      for z in ${SWEEP_DATASET_SIZE:-_}; do
-        best=0; flat=0
-        for t in ${SWEEP_THREADS:-_}; do
-          for q in ${SWEEP_IODEPTH:-_}; do
-            extra=(PODS="$p" SWEEP_ID="$SWEEP_ID")
-            [ "$n" != _ ] && extra+=(NCONNECT="$n")
-            [ "$t" != _ ] && extra+=(THREADS="$t")
-            [ "$q" != _ ] && extra+=(IODEPTH="$q")
-            [ "$z" != _ ] && extra+=("DATASET_SIZE=$z" CACHE_CHECK=warn)
-            log "sweep: test $SWEEP_TEST with ${extra[*]}"
-            rc=0; "$0" "$PROTO" "$SWEEP_TEST" "${extra[@]}" || rc=$?
-            dir=$(last_dir || true)
-            if [ $rc != 0 ] || [ -z "$dir" ] || [ "$dir" = "$prev_dir" ]; then
-              warn "sweep step failed: ${extra[*]}"
-              printf 'failed\t-\t-\t-\t-\t-\t-\t-\t%s\t%s\t%s\t-\t%s\t-\tfailed\t0\n' "$p" "${t/_/-}" "${q/_/-}" "${n/_/-}" >> "$STEPS"
-              [ "$FIND_STOP" = 1 ] && { why="a step failed"; break 2; }
-              continue
-            fi
-            prev_dir=$dir
-            rows=$(run_rows "$dir")
-            IFS=$'\t' read -r _g ops mibs wa wp ra rp cpu _rest <<< "$rows"     # first group decides
-            v=$(verdict "$SWEEP_TEST" "$wa" "$wp" "$ra" "$rp" "$cpu")
-            m=$ops; [ "$SWEEP_METRIC" = mibs ] && m=$mibs
-            if [ "$v" = ok ]; then
-              if awk -v m="$m" -v b="$best" -v g="$MIN_GAIN" 'BEGIN{ exit !(m > b*(1+g/100)) }'; then flat=0; else flat=$((flat+1)); v=flat; fi
-              awk -v m="$m" -v b="$best" 'BEGIN{ exit !(m > b) }' && best=$m
-            fi
-            first=1
-            while IFS= read -r row; do [ -n "$row" ] && printf '%s\t%s\t%s\n' "$row" "$v" "$first" >> "$STEPS"; first=0; done <<< "$rows"
-            if [ "$FIND_STOP" = 1 ]; then
-              case "$v" in
-                slo)    why="the latency target was missed ($(slo_text "$SWEEP_TEST"))"; break 2 ;;
-                client) why="the load generators were the limit (a daemon used >= ${CLIENT_CPU_MAX}% of its CPU): add PODS / CPU, not threads"; break 2 ;;
-                flat)   [ "$flat" -ge 2 ] && { why="no gain of more than ${MIN_GAIN}% in the last 2 steps (saturated)"; break 2; } ;;
-              esac
-            fi
-          done
-        done
-      done
-    done
-  done
-  unit="ops/s"; [ "$SWEEP_METRIC" = mibs ] && unit="MiB/s"
-  log "sweep results ($SWEEP_ID), test $SWEEP_TEST. Target: $(slo_text "$SWEEP_TEST")"
-  {
-    awk -F'\t' 'BEGIN { printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s  %s\n","pods","nconnect","threads","iodepth","block","dataset","phase","ops/s","MiB/s","rd_avg","rd_p99","wr_avg","wr_p99","cpu%","verdict" }
-      { v=$15; if (v=="slo") v="over target"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="flat") v="ok (no gain)"
-        printf "%-5s %-8s %-7s %-7s %-7s %-9s %-14s %11s %9s %8s %8s %8s %8s %6s  %s\n", $9,$13,$10,$11,$12,$14,$1,$2,$3,$6,$7,$4,$5,$8,v }' "$STEPS"
-    echo "(latencies in ms)"
-    [ -n "$why" ] && echo "stopped: $why"
-    awk -F'\t' -v col="$([ "$SWEEP_METRIC" = mibs ] && echo 3 || echo 2)" -v slo="$(has_targets && echo " within target ($(slo_text "$SWEEP_TEST"))")" '
-      function lat(a, p) { return (a=="-" && p=="-") ? "" : sprintf(" avg %s / p99 %s ms", a, p) }
-      $16==1 && ($15=="ok" || $15=="flat") && $col+0 > best { best=$col+0; l=$0 }
-      END { if (l=="") { print "BEST: no step met the target and was not client-limited"; exit }
-            split(l, f, "\t"); r=lat(f[6], f[7]); w=lat(f[4], f[5])
-            printf "BEST%s: %s ops/s, %s MiB/s%s%s  ->  PODS=%s THREADS=%s IODEPTH=%s%s (daemon cpu %s%%)\n", slo, f[2], f[3],
-              (r==""?"":", read"r), (w==""?"":", write"w), f[9], f[10], f[11], (f[13]=="-"?"":" NCONNECT="f[13]), f[8] }' "$STEPS"
-  } | tee "$RESULTS_DIR/$SWEEP_ID.txt"
-  log "saved to: $RESULTS_DIR/$SWEEP_ID.txt"
+  run_sweep
+  exit 0
+fi
+if [ "$TEST" = 19 ]; then
+  run_latency_curve
   exit 0
 fi
 
-# --------------------------------------------------------------- run setup ---
+# Single-run setup.
 case "$PROTO" in raw-block) PSHORT=blk ;; *) PSHORT=$PROTO ;; esac
 REL="$RELEASE_PREFIX-$PSHORT"
 [ "$FAMILY" != s3 ] && [ "$LAYOUT" = single ] && REL="$REL-single"
 FULL="$REL-elbencho"                     # chart fullname
 CTL="deploy/$FULL-ctl"
-RUN_ID="$(date +%Y%m%d-%H%M%S)"
+if [ "$PLAN" = 1 ]; then
+  RUN_ID="RUN_ID"
+else
+  RUN_ID="$(date +%Y%m%d-%H%M%S)"
+fi
 RUN_DIR="$RESULTS_DIR/$PROTO/$TEST-$TNAME/$RUN_ID"
 REMOTE_DIR="/tmp/eb/$RUN_ID"
-mkdir -p "$RUN_DIR"
-: > "$RUN_DIR/console.log"
+if [ "$PLAN" != 1 ]; then
+  mkdir -p "$RUN_DIR"
+  : > "$RUN_DIR/console.log"
+fi
 K="kubectl -n $NAMESPACE"
+# Git Bash (Windows) rewrites arguments that look like POSIX paths ("/data" -> "C:/Program Files/Git/data") before it
+# starts kubectl.exe, which breaks "kubectl exec ... /data". $K never gets a local path, so conversion is off for it
+# (helm keeps it: it does get local paths). No effect on Linux / macOS / WSL.
+[ -n "${MSYSTEM:-}" ] && K="env MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* $K"
 INSTANCES=1; { [ "$FAMILY" = s3 ] || [ "$PROTO" = nfs ]; } && INSTANCES=2
 # tests that load both service instances of a pod at the same time (S3 mixes, async checkpoints)
 BOTH_ACTIVE=0
 [ "$FAMILY" = s3 ] && [[ $TEST == 05 || $TEST == 06 || $TEST == 07 ]] && BOTH_ACTIVE=1
 [ "$TEST" = 14 ] && [ "${CKPT_MODE:-sync}" = async ] && BOTH_ACTIVE=1
-
-# ------------------------------------------- PODS=auto / CPU=auto (per node) ---
-# PODS=auto: PODS_PER_NODE daemons on every Ready, schedulable node (NODE_SELECTOR narrows the set).
-# CPU=auto : CPU_SHARE % of the free CPU (allocatable - requests of the other pods) of the weakest of
-#            these nodes, divided between the daemons of a node, in whole cores.
 ONE_NODE=0   # all daemons share one RWO volume -> one node
 [ "$FAMILY" != s3 ] && [ "$LAYOUT" = single ] && [ "${ACCESS_MODE:-ReadWriteOnce}" = ReadWriteOnce ] && [ "$PROTO" != nfs ] && ONE_NODE=1
-resolve_auto() {
-  [ -n "$TOLERATE_ALL" ] || { [ "$PODS" = auto ] && TOLERATE_ALL=1 || TOLERATE_ALL=0; }
-  [ "$PODS" = auto ] && [ -z "$CPU" ] && CPU=auto
-  [ "$CPU" = none ] && CPU=""
-  if [ "$PODS" != auto ] && [ "$CPU" != auto ]; then
-    [ "$PODS" -ge 1 ] 2>/dev/null || die "PODS must be a number or 'auto', got '$PODS'"
-    return 0
-  fi
-  local sel=() nodes count
-  [ -n "$NODE_SELECTOR" ] && sel=(-l "$NODE_SELECTOR")
-  # name, unschedulable, taint effects, allocatable cpu, Ready
-  nodes=$(kubectl get nodes ${sel[@]+"${sel[@]}"} --no-headers -o 'custom-columns=N:.metadata.name,U:.spec.unschedulable,T:.spec.taints[*].effect,C:.status.allocatable.cpu,R:.status.conditions[?(@.type=="Ready")].status') \
-    || die "PODS=auto / CPU=auto need permission to list nodes (kubectl get nodes) - set PODS and CPU by hand"
-  nodes=$(printf '%s\n' "$nodes" | awk -v tol="$TOLERATE_ALL" '$2!="true" && $5=="True" && (tol==1 || $3 !~ /NoSchedule|NoExecute/) { print $1, $4 }')
-  count=$(printf '%s\n' "$nodes" | grep -c . || true)
-  [ "$count" -ge 1 ] || die "no Ready, schedulable node found${NODE_SELECTOR:+ for NODE_SELECTOR=$NODE_SELECTOR}$([ "$TOLERATE_ALL" = 1 ] || echo ' (tainted nodes are skipped: TOLERATE_ALL=1 includes them)')"
-  local per_node=$PODS_PER_NODE
-  if [ "$PODS" = auto ]; then
-    if [ "$ONE_NODE" = 1 ]; then
-      PODS=2; per_node=2
-      warn "PODS=auto: test $TEST shares one ReadWriteOnce volume, so all daemons run on ONE node - using PODS=2"
-    else
-      PODS=$(( count * PODS_PER_NODE ))
-      if [ "$PODS_PER_NODE" = 1 ]; then SPREAD=required; else SPREAD=even; fi
-      log "PODS=auto: $count nodes x $PODS_PER_NODE = $PODS daemons (spread: $SPREAD$([ "$TOLERATE_ALL" = 1 ] && echo ', all taints tolerated'))"
-    fi
-  else
-    [ "$PODS" -ge 1 ] 2>/dev/null || die "PODS must be a number or 'auto', got '$PODS'"
-    if [ "$ONE_NODE" = 1 ]; then per_node=$PODS; else per_node=$(( (PODS + count - 1) / count )); fi
-  fi
-  if [ "$CPU" = auto ]; then
-    local used milli
-    # node, namespace, release, cpu requests of the containers; finished pods do not count
-    used=$(kubectl get pods -A --no-headers --field-selector=status.phase!=Succeeded,status.phase!=Failed \
-             -o 'custom-columns=N:.spec.nodeName,NS:.metadata.namespace,I:.metadata.labels.app\.kubernetes\.io/instance,C:.spec.containers[*].resources.requests.cpu' 2>/dev/null) \
-      || { used=""; warn "CPU=auto: cannot list the pods of all namespaces - using the allocatable CPU of the nodes (other workloads are not subtracted)"; }
-    milli=$(printf '%s\n' "$used" | awk -v nodes="$nodes" -v ns="$NAMESPACE" -v rel="$REL" -v share="$CPU_SHARE" -v ppn="$per_node" '
-      function m(v) { if (v=="" || v ~ /none/) return 0; return (v ~ /m$/) ? v+0 : v*1000 }
-      BEGIN { n=split(nodes, l, "\n"); for (i=1;i<=n;i++) { split(l[i], f, " "); if (f[1]!="") free[f[1]]=m(f[2]) } }
-      ($1 in free) && !($2==ns && $3==rel) { k=split($4, c, ","); for (i=1;i<=k;i++) free[$1]-=m(c[i]) }
-      END { min=-1; for (x in free) if (min<0 || free[x]<min) min=free[x]; if (min<0) min=0
-            printf "%d\n", min*share/100/ppn }')
-    if [ "$milli" -ge 1000 ]; then CPU=$(( milli / 1000 ))
-    elif [ "$milli" -ge 100 ]; then CPU="${milli}m"
-    else die "CPU=auto: the weakest node has no free CPU for $per_node daemon(s) - free some CPU, use NODE_SELECTOR, or set CPU by hand"; fi
-    log "CPU=auto: $CPU per daemon (${CPU_SHARE}% of the free CPU of the weakest node, $per_node daemon(s) per node)"
-  fi
-}
-resolve_auto
-
-# ------------------------------------------------------------ dataset size ---
-# DATASET_SIZE is the total of all daemons. The runner derives everything else:
-#   nfs / xfs : FILES = size per daemon / FILE_SIZE (default 64g; smaller datasets get one smaller file)
-#   raw block : DEV_SIZE = size per daemon (the tested range of every device)
-#   s3        : objects per thread = DATASET_SIZE / (OBJ_SIZE x daemons x threads); mixes: DATASET_SIZE / avg size
-# nfs/xfs/raw-block keep ONE dataset per deployment for all tests, so switching tests does not prepare again.
-# Layout multi splits it over the daemons (DATASET_PODS = the largest pod count of a sweep), layout single is one
-# shared set. xfs / raw-block volumes (PVC_SIZE) are sized to hold it, unless PVC_SIZE is given.
-size_dataset() {
-  local units=1 total pu cap gib=1073741824 mib=1048576
-  if [ "$FAMILY" = s3 ]; then
-    local pt=${THREADS:-1} ob
-    [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
-    case "$TEST" in
-      01|02|08|09|05|06|07) : "${DATASET_SIZE:=16g}" ;;
-      03|04|16)             : "${DATASET_SIZE:=4t}" ;;
-      pgd) local lo hi; read -r lo hi <<< "$(pgd_range "$OBJ_CLASS")"
-           PGD_OBJECTS=$(pgd_objects "$OBJ_CLASS" "$PODS" "$THREADS")
-           log "dataset: $PGD_OBJECTS $OBJ_CLASS objects of $(hr "$lo") - $(hr "$hi") (random), ~$(hr $(( PGD_OBJECTS * (lo + hi) / 2 ))), $(( PGD_OBJECTS / (PODS * THREADS) )) per thread; mode $MATRIX_MODE$([ "$MATRIX_MODE" = time ] && echo " (${DURATION}s per run)")"
-           return 0 ;;
-      *) return 0 ;;
-    esac
-    total=$(to_bytes "$DATASET_SIZE")
-    if [[ $TEST =~ ^0[5-7]$ ]]; then
-      MIX_OBJECTS=$(( total / $(mix_avg "$BS_MIX") )); [ "$MIX_OBJECTS" -ge 100 ] || MIX_OBJECTS=100
-      log "dataset: $(hr "$total") = $MIX_OBJECTS objects of $BS_MIX"
-    else
-      ob=$(to_bytes "$OBJ_SIZE"); OBJECTS=$(( total / ob / (PODS * pt) )); [ "$OBJECTS" -ge 1 ] || OBJECTS=1
-      log "dataset: $(hr "$total") = $OBJECTS objects of $OBJ_SIZE per thread x $((PODS * pt)) threads$([ "$pt" != "$THREADS" ] && echo " (prepared for the largest step, THREADS=$pt)")"
-    fi
-    return 0
-  fi
-  : "${DATASET_SIZE:=4t}"
-  [ "$LAYOUT" = multi ] && units=${DATASET_PODS:-$PODS}
-  total=$(to_bytes "$DATASET_SIZE")
-  pu=$(( total / units / mib * mib ))
-  if [ "$FAMILY" = file ]; then
-    if [ "$PROTO" = xfs ] && [ -n "${PVC_SIZE:-}" ]; then
-      cap=$(( $(to_bytes "$PVC_SIZE") * 90 / 100 / mib * mib ))
-      [ "$pu" -gt "$cap" ] && { warn "PVC_SIZE=$PVC_SIZE holds only $(hr "$cap") per daemon - the dataset is smaller than wanted ($(hr "$pu"))"; pu=$cap; }
-    fi
-    : "${FILE_SIZE:=64g}"
-    if [ -z "${FILES:-}" ]; then FILES=$(( pu / $(to_bytes "$FILE_SIZE") )); [ "$FILES" -ge 1 ] || FILES=1; fi
-    FILE_SIZE="$(( pu / FILES / mib ))m"          # the files together give exactly the dataset
-    if [ "$PROTO" = xfs ] && [ -z "${PVC_SIZE:-}" ]; then   # + 5% and 10 GiB for the filesystem
-      PVC_SIZE="$(( (FILES * $(to_bytes "$FILE_SIZE") * 105 / 100 + gib - 1) / gib + 10 ))Gi"
-    fi
-  else
-    if [ -n "${PVC_SIZE:-}" ]; then
-      cap=$(( $(to_bytes "$PVC_SIZE") / mib * mib ))
-      [ "$pu" -gt "$cap" ] && { warn "PVC_SIZE=$PVC_SIZE is smaller than the wanted $(hr "$pu") per daemon - testing the whole device"; pu=$cap; }
-    fi
-    DEV_SIZE="$(( pu / mib ))m"
-    [ -n "${PVC_SIZE:-}" ] || PVC_SIZE="$(( ($(to_bytes "$DEV_SIZE") + gib - 1) / gib ))Gi"
-  fi
-  local per; per=$([ "$FAMILY" = file ] && echo "$FILES file(s) of $FILE_SIZE" || echo "$DEV_SIZE")
-  log "dataset: $(hr "$total") = $per per $([ "$LAYOUT" = multi ] && echo "daemon x $units" || echo "shared target")$([ "$PROTO" = nfs ] || echo ", volumes of $PVC_SIZE")"
-}
-size_dataset
-
-# IOPS tests: how long the measured IO needs to go once through the dataset (IOPS_COVER_MIN wanted)
-cover_check() {
-  case "$TEST" in 01|02|05|06|08|09) ;; *) return 0 ;; esac
-  [ "${DATASET_BYTES:-0}" -gt 0 ] || return 0
-  local row; row=$(run_rows "$RUN_DIR" | head -1)
-  [ -n "$row" ] || return 0
-  awk -F'\t' -v d="$DATASET_BYTES" -v c="$IOPS_COVER_MIN" '{ b=$3*1048576; if (b<=0) exit
-    min=d/b/60; need=b*60*c
-    printf "DATASET  %.0f GiB are gone through once every %.1f min at %d MiB/s (wanted >= %s min)\n", d/1073741824, min, $3, c
-    if (min < c) printf "WARNING: the same data is hit again after %.1f min. For %s min at this rate: DATASET_SIZE=%dg\n", min, c, need/1073741824+1 }'  <<< "$row"
-}
-case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be preferred | required | even | none" ;; esac
-
-# Record all parameters of this run
-{
-  echo "# $PROTO $TEST-$TNAME  ($RUN_ID)"
-  for v in PROTO TEST TNAME LAYOUT NAMESPACE REL PODS THREADS IODEPTH BS BS_MIX READ_PCT DURATION \
-           FILES FILE_SIZE PVC_SIZE STORAGE_CLASS NFS_SERVER NFS_PATH NFS_STORAGE_CLASS NFS_VERS NCONNECT \
-           RSIZE WSIZE NFS_EXTRA_OPTS S3_ENDPOINT S3_REGION BUCKET_PREFIX BUCKETS OBJ_SIZE OBJECTS \
-           MIX_OBJECTS META_DIRS META_FILES EXTRA_ARGS SPREAD CPU CPU_LIMIT MEMORY \
-           PODS_PER_NODE TOLERATE_ALL NODE_SELECTOR LAT_READ LAT_WRITE TPUT_LAT_FACTOR DATASET_SIZE IOPS_COVER_MIN \
-           DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY \
-           OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL; do
-    [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
-  done
-} > "$RUN_DIR/params.env"
-
-# ------------------------------------------------------------ helm values ----
 VALUES="$RUN_DIR/values.yaml"
-res_yaml() {   # res_yaml <indent> <cpu> <memory>: cpu limit only with CPU_LIMIT=1, memory always request = limit
-  local in=$1 c=$2 m=$3
-  [ -n "$c$m" ] || { echo "$in{}"; return; }
-  echo "${in}requests:"; [ -n "$c" ] && echo "$in  cpu: \"$c\""; [ -n "$m" ] && echo "$in  memory: \"$m\""
-  if [ -n "$m" ] || { [ "$CPU_LIMIT" = 1 ] && [ -n "$c" ]; }; then
-    echo "${in}limits:"; [ "$CPU_LIMIT" = 1 ] && [ -n "$c" ] && echo "$in  cpu: \"$c\""; [ -n "$m" ] && echo "$in  memory: \"$m\""
-  fi
-  return 0
-}
-render_values() {
-  {
-    echo "mode: service"
-    echo "replicaCount: $PODS"
-    echo "terminationGracePeriodSeconds: 5"
-    [ -n "$IMAGE_REPO$IMAGE_TAG" ] && { echo "image:"; [ -n "$IMAGE_REPO" ] && echo "  repository: $IMAGE_REPO"; [ -n "$IMAGE_TAG" ] && echo "  tag: \"$IMAGE_TAG\""; }
-    echo "serviceMode:"
-    # 2 service instances: S3 mixes and async checkpoints run two coordinated elbencho runs at once
-    echo "  instancesPerPod: $INSTANCES"
-    echo "  controller: {enabled: true}"
-    if [ -n "$CPU$MEMORY" ]; then
-      # CPU is the request of the whole pod. The 2nd service instance is idle in most tests and then gets
-      # nothing; in tests that load both instances the CPU is split between them.
-      local c1=$CPU c2=""
-      if [ "$INSTANCES" = 2 ]; then
-        if [ "$BOTH_ACTIVE" = 1 ] && [ -n "$CPU" ]; then c1="$(( $(to_milli "$CPU") / 2 ))m"; c2=$c1
-        elif [ "$CPU_LIMIT" = 1 ] && [ -n "$CPU" ]; then c2=100m; fi   # a Guaranteed pod needs limits on every container
-        echo "  extraInstanceResources:"
-        if [ -n "$c2" ] || [ "$BOTH_ACTIVE" = 1 ]; then res_yaml "    " "$c2" "$MEMORY"; else echo "    {}"; fi
-      fi
-      echo "resources:"
-      res_yaml "  " "$c1" "$MEMORY"
-    fi
-    [ "$TOLERATE_ALL" = 1 ] && echo "tolerations: [{operator: Exists}]"
-    [ -n "$NODE_SELECTOR" ] && { echo "nodeSelector:"; echo "  \"${NODE_SELECTOR%%=*}\": \"${NODE_SELECTOR#*=}\""; }
-    local sel="{matchLabels: {app.kubernetes.io/name: elbencho, app.kubernetes.io/instance: $REL}}"
-    if [ "$SPREAD" = even ] && [ "$ONE_NODE" != 1 ]; then
-      # the same number of daemons on every node (taints are honored unless all are tolerated anyway)
-      echo "topologySpreadConstraints:"
-      echo "  - maxSkew: 1"
-      echo "    topologyKey: kubernetes.io/hostname"
-      echo "    whenUnsatisfiable: DoNotSchedule"
-      [ "$TOLERATE_ALL" = 1 ] || echo "    nodeTaintsPolicy: Honor"
-      echo "    labelSelector: $sel"
-    fi
-    echo "affinity:"
-    if [ "$ONE_NODE" = 1 ]; then
-      # one RWO volume shared by all daemons -> they must run on the same node
-      echo "  podAffinity:"
-      echo "    requiredDuringSchedulingIgnoredDuringExecution:"
-      echo "      - {topologyKey: kubernetes.io/hostname, labelSelector: $sel}"
-    elif [ "$SPREAD" = preferred ]; then
-      echo "  podAntiAffinity:"
-      echo "    preferredDuringSchedulingIgnoredDuringExecution:"
-      echo "      - weight: 100"
-      echo "        podAffinityTerm: {topologyKey: kubernetes.io/hostname, labelSelector: $sel}"
-    elif [ "$SPREAD" = required ]; then
-      echo "  podAntiAffinity:"
-      echo "    requiredDuringSchedulingIgnoredDuringExecution:"
-      echo "      - {topologyKey: kubernetes.io/hostname, labelSelector: $sel}"
-    else
-      echo "  {}"
-    fi
-    profile_values      # protocol specific part (profile.env)
-  } > "$VALUES"
-}
 
-# ------------------------------------------------------------- deployment ---
-# Why pods do not come up: pod states and the latest warning events (SCC/PodSecurity "forbidden" errors are
-# events of the StatefulSet, scheduling and image problems are events of the pods).
-deploy_diag() {
-  echo "--- pods of $REL:" >&2
-  $K get pods -l app.kubernetes.io/instance="$REL" >&2 || true
-  echo "--- latest warning events of $REL:" >&2
-  $K get events --field-selector type=Warning --sort-by=.lastTimestamp -o go-template='{{range .items}}{{.involvedObject.kind}}/{{.involvedObject.name}} {{.reason}}: {{.message}}{{"\n"}}{{end}}' 2>/dev/null \
-    | grep -F "$FULL" | tail -6 >&2 || true
-}
+resolve_auto
+init_lat_hosts
+size_dataset
+case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be preferred | required | even | none" ;; esac
+write_params_env
+init_exec_flags
 
-# A StatefulSet replaces its pods ONE AT A TIME after a pod-template change (new HELM_ARGS, CPU, NCONNECT...),
-# even with podManagementPolicy Parallel, and stops at the first pod that does not become ready. Here all daemons
-# are restarted at once instead (they hold no state), so a change costs seconds, not minutes.
-restart_daemons_at_once() {
-  local i gen obs cur upd
-  for i in $(seq 1 30); do   # wait until the controller has seen the new spec
-    gen=$($K get "statefulset/$FULL" -o jsonpath='{.metadata.generation}' 2>/dev/null || true)
-    obs=$($K get "statefulset/$FULL" -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)
-    [ -n "$gen" ] && [ "$gen" = "$obs" ] && break; sleep 1
-  done
-  cur=$($K get "statefulset/$FULL" -o jsonpath='{.status.currentRevision}' 2>/dev/null || true)
-  upd=$($K get "statefulset/$FULL" -o jsonpath='{.status.updateRevision}' 2>/dev/null || true)
-  if [ -n "$cur" ] && [ "$cur" != "$upd" ]; then
-    log "pod settings changed: restarting all $PODS daemons at once"
-    $K delete pod -l "app.kubernetes.io/name=elbencho,app.kubernetes.io/instance=$REL" --wait=false >/dev/null
-  fi
-}
-
-# Every elbencho service must answer the controller pod, which runs all elbencho commands. elbencho itself waits
-# only 5 s and names just the first host it cannot reach. This probe asks every daemon port (1611, and 1612 for
-# a second instance) for "GET /status" from the controller pod, all in parallel, and sorts the failures by
-# cause. A pod is "Ready" when the kubelet on its OWN node reaches the port, so ready-but-unreachable means
-# the network between the controller and that pod blocks it.
-HOST_PROBE='k=0; for h in ${ELBENCHO_HOSTS//,/ } ${ELBENCHO_HOSTS_2//,/ }; do
-  k=$((k + 1)); [ $((k % 128)) = 0 ] && wait   # at most 128 probes at once (process limit of the pod)
-  ( n=${h%:*}; p=${h##*:}
-    r=$(timeout 5 bash -c "exec 3<>/dev/tcp/$n/$p && printf \"GET /status HTTP/1.0\r\n\r\n\" >&3 && head -c 12 <&3" 2>&1); rc=$?
-    case "$r" in
-      "HTTP/1."?" 200") s=ok ;;
-      *"not known"*|*"name resolution"*|*"Unknown host"*) s=dns ;;
-      *refused*) s=refused ;;
-      *"No route"*|*unreachable*) s=noroute ;;
-      *) if [ $rc = 124 ]; then s=timeout; else s=other; fi ;;
-    esac
-    echo "$h $s $(echo $r | tr -d "\r" | head -c 120)" ) &
-done; wait'
-check_hosts() {
-  local out bad n nbad pod port base c info ctl_node
-  out=$(ctl "$HOST_PROBE" 2>/dev/null | sort) || true
-  [ -n "$out" ] || { warn "could not run the reachability check in the controller pod"; return 0; }
-  n=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
-  bad=$(printf '%s\n' "$out" | awk '$2 != "ok"')
-  if [ -z "$bad" ]; then log "all $n elbencho services answer the controller pod"; return 0; fi
-  nbad=$(printf '%s\n' "$bad" | wc -l | tr -d ' ')
-  base=$(printf '%s\n' "$out" | awk '{p=$1; sub(/.*:/,"",p); if (m=="" || p+0<m) m=p+0} END{print m}')   # 1st instance
-  ctl_node=$($K get pod -l "app.kubernetes.io/instance=$REL,app.kubernetes.io/component=controller" \
-    -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)
-  {
-    echo "--- $nbad of $n elbencho services do not answer the controller pod (node ${ctl_node:-?}):"
-    printf '%-46s %-9s %-24s %-16s %s\n' SERVICE PROBLEM NODE POD-IP "CONTAINER (ready, restarts, last exit)"
-    while read -r h s _; do
-      pod=${h%%.*}; port=${h##*:}; c=elbencho   # containers: elbencho, elbencho-2 (port + 1)
-      [ "$port" != "$base" ] && c="elbencho-$((port - base + 1))"
-      info=$($K get pod "$pod" -o jsonpath="{.spec.nodeName} {.status.podIP} {range .status.containerStatuses[?(@.name=='$c')]}$c ready={.ready} restarts={.restartCount} {.lastState.terminated.reason}{end}" 2>/dev/null) \
-        || info="- - (pod $pod does not exist)"
-      # shellcheck disable=SC2086
-      set -- $info
-      printf '%-46s %-9s %-24s %-16s %s\n' "$h" "$s" "${1:--}" "${2:--}" "${*:3}"
-    done <<< "$bad"
-    echo "--- what the PROBLEM means:"
-    printf '%s\n' "$bad" | awk '{print $2}' | sort -u | while read -r s; do case $s in
-      dns)     echo "  dns      the name does not resolve: the pod does not exist (PODS changed, a stale controller pod) or cluster DNS fails" ;;
-      refused) echo "  refused  the pod is reachable, but nothing listens on the port: the elbencho container is (re)starting or crashed - see restarts / last exit (OOMKilled: raise MEMORY)" ;;
-      timeout) echo "  timeout  no answer within 5 s: packets are dropped - a NetworkPolicy in namespace $NAMESPACE, or a firewall between the controller's node and that node (compare the NODE column)" ;;
-      noroute) echo "  noroute  no route to the pod IP: the pod network between the nodes is broken for that node" ;;
-      *)       echo "  other    see the message: $(printf '%s\n' "$bad" | awk '$2=="other"{$1=$2="";print;exit}')" ;;
-    esac; done
-    echo "  By hand: $K get networkpolicy ; $K get pods -o wide ; and in the controller pod:"
-    echo "           timeout 5 bash -c 'exec 3<>/dev/tcp/<service>/1611' && echo open"
-  } >&2
-  die "$nbad of $n elbencho services are not reachable from the controller pod (see above)"
-}
-
-# xfs / raw-block: the volume size of a StatefulSet (volumeClaimTemplates) and of a PVC cannot shrink and in most
-# cases not grow in place. Existing volumes of the same StorageClass that are large enough are reused as they are;
-# otherwise the release and its volumes are removed and created again (the dataset is then prepared again).
-pvc_reconcile() {
-  [ "$FAMILY" != s3 ] && [ "$PROTO" != nfs ] || return 0
-  local cur sc
-  if [ "$LAYOUT" = multi ]; then
-    cur=$($K get "statefulset/$FULL" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}' 2>/dev/null || true)
-    sc=$($K get "statefulset/$FULL" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}' 2>/dev/null || true)
-  else
-    cur=$($K get "pvc/$FULL" -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || true)
-    sc=$($K get "pvc/$FULL" -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)
-  fi
-  [ -n "$cur" ] || return 0
-  if [ "$sc" = "$STORAGE_CLASS" ] && [ "$(to_bytes "$cur")" -ge "$(to_bytes "$PVC_SIZE")" ]; then
-    [ "$(to_bytes "$cur")" = "$(to_bytes "$PVC_SIZE")" ] || log "reusing the existing volumes of $cur (>= $PVC_SIZE)"
-    PVC_SIZE=$cur; return 0
-  fi
-  warn "the volumes change ($cur on '$sc' -> $PVC_SIZE on '$STORAGE_CLASS'): removing $REL and its volumes; the dataset is prepared again"
-  "$BENCH_DIR/cleanup.sh" "$PROTO" "RELEASES=$REL" "NAMESPACE=$NAMESPACE" >/dev/null
-}
-
-deploy() {
-  kubectl get namespace "$NAMESPACE" >/dev/null 2>&1 || kubectl create namespace "$NAMESPACE" >/dev/null
-  pvc_reconcile
-  if declare -F profile_predeploy >/dev/null; then profile_predeploy; fi
-  render_values
-  log "deploying $REL ($PODS daemons, layout=$LAYOUT) in namespace $NAMESPACE"
-  # no --wait: the readiness wait is done below, after the daemons have been restarted at once
-  # shellcheck disable=SC2086
-  helm upgrade --install "$REL" "$CHART" -n "$NAMESPACE" --create-namespace -f "$VALUES" \
-       --timeout "$WAIT_TIMEOUT" $HELM_ARGS >> "$RUN_DIR/console.log" 2>&1 \
-    || { tail -5 "$RUN_DIR/console.log" >&2; deploy_diag; die "helm deploy failed (see above)"; }
-  restart_daemons_at_once
-  $K rollout status "statefulset/$FULL" --timeout "$WAIT_TIMEOUT" >/dev/null 2>&1 \
-    || { deploy_diag; die "the $PODS daemons did not become ready within $WAIT_TIMEOUT (see above)"; }
-  $K rollout status "$CTL" --timeout "$WAIT_TIMEOUT" >/dev/null 2>&1 \
-    || { deploy_diag; die "the controller pod did not become ready within $WAIT_TIMEOUT (see above)"; }
-  check_hosts
-  if [ "$FAMILY" = file ] && [ -n "${EXPECT_FS:-}" ]; then
-    local fs; fs=$($K exec "$FULL-0" -c elbencho -- stat -f -c %T /data 2>/dev/null || true)
-    [ "$fs" = "$EXPECT_FS" ] || warn "/data in the pods is '$fs', expected '$EXPECT_FS' - check the StorageClass!"
-    log "filesystem under test: $fs"
-  fi
-  $K get pods -l "app.kubernetes.io/instance=$REL" -o wide >> "$RUN_DIR/console.log"
-}
-
-# ------------------------------------------------------- remote execution ---
-ctl() { $K exec -i "$CTL" -- bash -c "$1"; }
-
-S3_AUTH=""
-if [ "$FAMILY" = s3 ]; then
-  S3_AUTH='--s3endpoints "$AWS_ENDPOINT_URL" --s3key "$AWS_ACCESS_KEY_ID" --s3secret "$AWS_SECRET_ACCESS_KEY"'
-  [ -n "${S3_REGION:-}" ] && S3_AUTH="$S3_AUTH --s3region \"\$AWS_REGION\""
-fi
-LIVE_FLAGS="--nolive"; [ "$LIVE" = 1 ] && LIVE_FLAGS="--live1n --liveint 5000"
-LAT_FLAGS=""; [ "$LAT" = 1 ] && LAT_FLAGS="--lat --latpercent --latpercent9s 2"
-
-# eb <phase-name> <measured:0|1> <hosts-var> <elbencho args...>
-eb_cmd() {
-  local name=$1 measured=$2 hv=$3; shift 3
-  local extra=""; [ "$measured" = 1 ] && extra="$LAT_FLAGS $EXTRA_ARGS"
-  # data content of every write (prepare included): compressible/dedupable when BLOCKVARPCT < 100
-  if [ -n "$BLOCKVARPCT" ] && [[ " $* " == *" -w "* ]]; then extra="$extra --blockvarpct $BLOCKVARPCT"; fi
-  printf 'elbencho %s --hosts "$%s" %s --label %q --csvfile %s/%s.csv --resfile %s/%s.txt %s %s' \
-    "$S3_AUTH" "$hv" "$LIVE_FLAGS" "$PROTO/$TEST-$TNAME/$name" "$REMOTE_DIR" "$name" "$REMOTE_DIR" "$name" \
-    "$extra" "$(printf '%q ' "$@")"
-}
-# The command as it runs (LAT flags, EXTRA_ARGS, BLOCKVARPCT included), without the bookkeeping options
-# (label, result files, live output). The S3 keys show as $ELBENCHO_S3 (names only, never values), so the
-# line can be pasted as it is into the controller pod.
-eb_show() {
-  local c=$1 s3='$ELBENCHO_S3'
-  [ -n "$S3_AUTH" ] && c=${c/"$S3_AUTH"/$s3}
-  c=${c/" $LIVE_FLAGS "/ }
-  printf '%s\n' "$c" | sed -E 's/ --(label|csvfile|resfile) [^ ]+//g; s/ +/ /g; s/ $//'
-}
-eb() {
-  local name=$1 rc=0
-  log "phase '$name': $(eb_show "$(eb_cmd "$@")")"
-  [ "$2" = 1 ] && cpu_begin elbencho
-  ctl_run "$(eb_cmd "$@")" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
-  [ "$2" = 1 ] && cpu_end "$name"
-  return $rc
-}
-
-# Two elbencho runs that start in the same second, each on its own service instance of every daemon
-# (S3 mixes: readers + writers; test 14: epoch reads + async checkpoint). Commands: eb_cmd ... --start '$S'.
-# elbencho checks --start only AFTER its setup: connecting to every daemon and, with --treefile, uploading the
-# treefile to every daemon, which parses it. With millions of objects in the treefile this takes longer than
-# any fixed lead time -> "Defined start time has already passed. Aborting." So a dry run of both commands (the
-# same setup, no I/O) times the setup first, and the common start is 2 x that + 10 s ahead (START_DELAY=<s>
-# skips the dry run). When one run fails (or misses the start), its partner is stopped: it must not run alone.
-# A missed start is retried with a longer lead time.
-PAIR_SH='la=$D/.$NA.log lb=$D/.$NB.log
-late() { grep -qs "start time has already passed" "$la" "$lb"; }
-both() {   # both <start time, 0 = none> [extra elbencho args]
-  S=$1; shift
-  ra "$@" > "$la" 2>&1 & pa=$!
-  rb "$@" > "$lb" 2>&1 & pb=$!
-  while kill -0 $pa 2>/dev/null && kill -0 $pb 2>/dev/null; do sleep 1; done
-  if kill -0 $pa 2>/dev/null; then p1=$pb p2=$pa; else p1=$pa p2=$pb; fi   # p1 ended first
-  st=0; wait $p1 || { st=1; kill -INT $p2 2>/dev/null; }   # elbencho then interrupts its services
-  wait $p2 || st=1
-  return $st
-}'
-PAIR_DRY='t0=$(date +%s); both 0 --dryrun; st=$?; [ $st = 0 ] || cat "$la" "$lb"
-echo "setup-seconds $(( $(date +%s) - t0 ))"; rm -f "$la" "$lb"; exit $st'
-PAIR_RUN='both $(( $(date +%s) + DELAY )); st=$?; cat "$la" "$lb"; late && st=75; rm -f "$la" "$lb"; exit $st'
-eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd phase names)
-  local na=$1 a=$2 nb=$3 b=$4 delay=$START_DELAY pre out setup what=connect try rc=0
-  a=${a//\\\$S/\$S}; b=${b//\\\$S/\$S}   # let the remote shell expand the common start time
-  log "phase '$na': $(eb_show "$a")"
-  log "phase '$nb': $(eb_show "$b")"
-  pre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' \
-        "$REMOTE_DIR" "$na" "$nb" "$a" "$b" "$PAIR_SH")
-  if [ "$delay" = auto ]; then
-    out=$(ctl_run "$pre"$'\n'"$PAIR_DRY") || { printf '%s\n' "$out" | tee -a "$RUN_DIR/console.log"; warn "dry run of '$na' + '$nb' failed"; return 1; }
-    setup=$(printf '%s\n' "$out" | awk '/^setup-seconds /{print $2}')
-    delay=$(( 2 * ${setup:-5} + 10 ))
-    [[ "$a$b" == *--treefile* ]] && what="connect + treefile upload to every daemon"
-    log "setup of both runs ($what) takes ${setup:-?}s -> common start in ${delay}s"
-  fi
-  case "$delay" in ''|*[!0-9]*) die "START_DELAY must be auto or a number of seconds" ;; esac
-  for try in 1 2 3; do
-    rc=0
-    cpu_begin elbencho elbencho-2
-    ctl_run "$pre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
-    [ "$rc" = 75 ] || { CPU_SKIP_S=$delay cpu_end "$na" "$nb"; return $rc; }
-    [ "$try" = 3 ] && break
-    delay=$(( 2 * delay + 10 ))
-    warn "a run was not ready at the common start (its setup took longer) - both again with ${delay}s lead time"
-    ctl "rm -f $REMOTE_DIR/$na.csv $REMOTE_DIR/$na.txt $REMOTE_DIR/$nb.csv $REMOTE_DIR/$nb.txt"
-  done
-  warn "the runs missed their common start 3 times - set START_DELAY=<seconds> (last lead time: ${delay}s)"
-  return $rc
-}
-
-# ------------------------------------------------ CPU used by the daemons ----
-# A saturated load generator looks exactly like slow storage: the result stops growing and the measured
-# latency rises. So the CPU time every daemon container used during a measured phase is read from its cgroup
-# counters (v2: cpu.stat, v1: cpuacct.usage) and compared with what the pod may use (CPU request, else the
-# cores of its node). Output per sample: usage_usec throttled_usec now_ns cores
-CPU_PROBE='u=; t=0; s=/sys/fs/cgroup/cpu.stat
-if grep -q usage_usec $s 2>/dev/null; then u=$(awk "/^usage_usec/{print \$2}" $s); t=$(awk "/^throttled_usec/{print \$2}" $s)
-else for f in /sys/fs/cgroup/cpuacct/cpuacct.usage /sys/fs/cgroup/cpu,cpuacct/cpuacct.usage; do [ -r $f ] && { u=$(($(cat $f)/1000)); break; }; done; fi
-[ -n "$u" ] && echo "$u ${t:-0} $(date +%s%N) $(nproc)"'
-: "${CPU_SAMPLE_PODS:=64}"   # with more pods, the CPU of this many pods (evenly spread) is sampled
-cpu_sample() {   # cpu_sample <outfile> <container>...
-  local out=$1 i c n=0 idx; shift
-  : > "$out"
-  idx=$(seq 0 $((PODS - 1)))
-  [ "$PODS" -le "$CPU_SAMPLE_PODS" ] || idx=$(awk -v p="$PODS" -v k="$CPU_SAMPLE_PODS" 'BEGIN { for (j = 0; j < k; j++) print int(j * p / k) }')
-  for i in $idx; do
-    for c in "$@"; do
-      { r=$($K exec "$FULL-$i" -c "$c" -- sh -c "$CPU_PROBE" 2>/dev/null) && [ -n "$r" ] && echo "$i $c $r" >> "$out"; } &
-      n=$((n + 1)); [ $((n % 16)) = 0 ] && wait
-    done
-  done
-  wait
-  return 0
-}
-CPU_CONTAINERS=""
-cpu_begin() {   # cpu_begin <container>...
-  [ "$CLIENT_CPU" = 1 ] || return 0
-  CPU_CONTAINERS="$*"
-  # shellcheck disable=SC2086
-  cpu_sample "$RUN_DIR/.cpu0" $CPU_CONTAINERS
-}
-cpu_end() {     # cpu_end <phase>...  -> <phase>.cpu: "avg_cores busiest_cores busiest_pct throttled_pct available_cores"
-  [ "$CLIENT_CPU" = 1 ] && [ -s "$RUN_DIR/.cpu0" ] || return 0
-  # shellcheck disable=SC2086
-  cpu_sample "$RUN_DIR/.cpu1" $CPU_CONTAINERS
-  local st ph
-  # CPU_SKIP_S: seconds of the window in which the daemons only waited (common start of eb_pair)
-  st=$(awk -v req="$([ -n "$CPU" ] && to_milli "$CPU" || echo 0)" -v skip="${CPU_SKIP_S:-0}" '
-    FNR==NR { u[$1" "$2]=$3; t[$1" "$2]=$4; ns[$1" "$2]=$5; next }
-    ($1" "$2) in u { k=$1" "$2; dt=($5-ns[k])/1e9-skip; if (dt<=0) next
-      cores[$1]+=($3-u[k])/1e6/dt; thr+=($4-t[k])/1e6; wall+=dt; np[$1]=$6; seen=1 }
-    END { if (!seen) exit
-      for (p in cores) { n++; sum+=cores[p]; if (cores[p]>=max) { max=cores[p]; av=(req>0 ? req/1000 : np[p]) } }
-      printf "%.1f %.1f %.0f %.0f %.1f\n", sum/n, max, (av>0 ? 100*max/av : 0), (wall>0 ? 100*thr/wall : 0), av }' "$RUN_DIR/.cpu0" "$RUN_DIR/.cpu1")
-  rm -f "$RUN_DIR/.cpu0" "$RUN_DIR/.cpu1"
-  [ -n "$st" ] || return 0
-  for ph in "$@"; do echo "$st" > "$RUN_DIR/$ph.cpu"; done
-  # shellcheck disable=SC2086
-  set -- $st
-  log "daemon CPU: average $1 cores per pod, busiest pod $2 of $5 cores ($3%)$([ "$4" -gt 0 ] && echo ", throttled $4% of the time")$(
-    [ "$PODS" -gt "$CPU_SAMPLE_PODS" ] && echo " ($CPU_SAMPLE_PODS of $PODS pods sampled)")"
-  if [ "$3" -ge "$CLIENT_CPU_MAX" ]; then
-    warn "CLIENT-LIMITED: the busiest daemon used $3% of its CPU. This result measures the load generators, not the storage - add PODS or CPU instead of threads"
-  elif [ "$4" -ge 5 ]; then
-    warn "the daemons were CPU-throttled $4% of the time (cpu limit): latencies are inflated - raise CPU or run with CPU_LIMIT=0"
-  fi
-  return 0
-}
-
-# Run a shell script in the controller pod and stream its output; returns its exit code.
-# DETACH=1: the script runs detached (setsid/nohup) and its output is polled, so a dropped
-# kubectl connection (VPN, SSH, laptop sleep) does not stop the benchmark - we just reconnect.
-ctl_run() {
-  if [ "$DETACH" != 1 ]; then ctl "mkdir -p $REMOTE_DIR && $1"; return; fi
-  # unique id per call (ctl_run usually runs in a "| tee" subshell, so no shared counter)
-  local d=$REMOTE_DIR id="job-$(date +%s)-$RANDOM$RANDOM" off=0 size rc meta down=0 lost=0
-  # (only the nohup part goes to the background: a backgrounded "cat" would read /dev/null)
-  printf '%s\n' "$1" | $K exec -i "$CTL" -- bash -c "mkdir -p $d && cat > $d/$id.sh && \
-    { nohup setsid bash -c 'echo \$\$ > $d/$id.pid; bash $d/$id.sh > $d/$id.out 2>&1; echo \$? > $d/$id.rc' >/dev/null 2>&1 < /dev/null & }" \
-    || die "could not start the benchmark in the controller pod"
-  [ "$($K exec "$CTL" -- bash -c "wc -c < $d/$id.sh" 2>/dev/null)" -gt 1 ] 2>/dev/null || die "the benchmark script did not reach the controller pod"
-  # Ctrl+C here stops the benchmark in the cluster as well (elbencho interrupts its services)
-  trap "$K exec $CTL -- bash -c 'kill -INT -- -\$(cat $d/$id.pid) 2>/dev/null' >/dev/null 2>&1; exit 130" INT TERM
-  while :; do
-    if meta=$($K exec "$CTL" -- bash -c "echo \$(stat -c %s $d/$id.out 2>/dev/null || echo 0) \$(cat $d/$id.rc 2>/dev/null || echo -)" 2>/dev/null); then
-      [ $lost = 1 ] && log "connection restored - the benchmark kept running in the cluster"
-      lost=0; down=0
-      size=${meta% *}; rc=${meta#* }
-      if [ "$size" -gt "$off" ]; then
-        $K exec "$CTL" -- bash -c "tail -c +$((off + 1)) $d/$id.out | head -c $((size - off))" 2>/dev/null && off=$size
-      fi
-      if [ "$rc" != "-" ] && [ "$off" -ge "$size" ]; then trap - INT TERM; return "$rc"; fi
-    else
-      [ $lost = 0 ] && warn "lost the connection to the cluster - the benchmark keeps running there; retrying every ${POLL}s"
-      lost=1; down=$((down + POLL))
-      [ $down -lt "$RECONNECT_TIMEOUT" ] || die "no connection for ${RECONNECT_TIMEOUT}s - results stay in $CTL:$d"
-    fi
-    sleep "$POLL"
-  done
-}
-fetch() { # copy result files of this run from the controller
-  local f
-  for f in $(ctl "ls -tr $REMOTE_DIR 2>/dev/null" || true); do   # oldest first -> phase order kept
-    ctl "cat $REMOTE_DIR/$f" > "$RUN_DIR/$f"; sleep 0.01
-  done
-}
-
-# ------------------------------------------------------- dataset markers ----
-ds_get() { $K get "statefulset/$FULL" -o go-template="{{index .metadata.annotations \"elbencho-bench/$1\"}}" 2>/dev/null | sed 's/<no value>//'; }
-ds_set() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" >/dev/null; }
-need_prepare() { # kind signature
-  case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
-  [ "$(ds_get "$1")" != "$2" ]
-}
-need_prepare_pods() { # kind signature-without-pods: the marker is "<signature>,pods=N" (N daemons have the data)
-  case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
-  local cur; cur=$(ds_get "$1")
-  [ "${cur%,pods=*}" = "$2" ] || return 0
-  [ "$LAYOUT" = single ] && return 1
-  [ "${cur##*,pods=}" -ge "$PODS" ] 2>/dev/null && return 1
-  return 0
-}
-
-# ---------------------------------------------------------------- summary ---
-summarize() {
-  local f out="$RUN_DIR/summary.txt"
-  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct"
-  if [ -f "$RESULTS_DIR/summary.csv" ] && [ "$(head -1 "$RESULTS_DIR/summary.csv")" != "$hdr" ]; then
-    mv "$RESULTS_DIR/summary.csv" "$RESULTS_DIR/summary-old-$RUN_ID.csv"   # older column layout
-  fi
-  [ -f "$RESULTS_DIR/summary.csv" ] || echo "$hdr" > "$RESULTS_DIR/summary.csv"
-  {
-    printf '%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s\n' PHASE OP IOPS RD-IOPS TOTAL-IOPS MiB/s RD-MiB/s LAT-us RD-LAT-us CPU%
-    for f in $(ls -tr "$RUN_DIR"/*.csv 2>/dev/null); do
-      [ -e "$f" ] || continue
-      # p99 per operation from the human readable result file: "OP w_p99 r_p99"
-      local p99s
-      p99s=$(awk '/^[A-Z]/{op=$1}
-        /IO (wr )?lat % us/ { if (match($0, / 99%<=[0-9]+/)) w[op]=substr($0,RSTART+6,RLENGTH-6) }
-        /IO rd lat % us/    { if (match($0, / 99%<=[0-9]+/)) r[op]=substr($0,RSTART+6,RLENGTH-6) }
-        END { for (o in w) printf "%s=%s:%s;", o, w[o], r[o] }' "${f%.csv}.txt" 2>/dev/null || true)
-      awk -F, -v phase="$(basename "$f" .csv)" -v sum="$RESULTS_DIR/summary.csv" -v meta="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT,$PODS,${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v p99s="$p99s" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
-        BEGIN { n=split(p99s, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) { split(kv[2], wr, ":"); pw[kv[1]]=wr[1]; pr[kv[1]]=wr[2] } }
-        NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-        # [first] = all workers still running (stonewall). If that phase was too short to measure
-        # (0 ms, elbencho prints a 1234567 placeholder) fall back to the [last] values.
-        function g(k,  kk) { kk=k; if (fb && kk ~ /\[first\]$/) sub(/\[first\]$/,"[last]",kk); return (kk in h) ? $(h[kk]) : "" }
-        $0 ~ /^[0-9]/ {
-          fb=0; if ($(h["time ms [first]"])+0 == 0) fb=1
-          op=g("operation"); iops=g("IOPS [first]"); if (iops=="") iops=g("entries/s [first]")
-          if (op ~ /MKDIRS|DELDIRS|STAT|DELFILES|LISTOBJ|MKBUCKETS/ || iops=="0") iops=g("entries/s [first]")
-          r=g("rwmix read IOPS [first]"); if (r=="") r=g("rwmix read entries/s [first]")
-          tot=iops+r
-          printf "%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s\n", phase, op, iops, (r==""?"-":r), tot, g("MiB/s [first]"), (r==""?"-":g("rwmix read MiB/s [first]")), g("IO lat us [avg]"), g("rwmix read IO lat us [avg]"), (cpu==""?"-":cpu)
-          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), g("rwmix read MiB/s [first]"), g("IO lat us [avg]"), g("rwmix read IO lat us [avg]"), pw[op], pr[op], $(h["time ms [last]"]), dsg, dir, sw, cpu >> sum
-        }' "$f"
-    done
-  } | tee "$out"
-  local f2 pct=""
-  for f2 in "$RUN_DIR"/*.txt; do
-    [ -e "$f2" ] || continue
-    pct+=$(awk -v p="$(basename "$f2" .txt)" '/^[A-Z]/{op=$1} /IO (rd |wr )?lat % us/{sub(/^ +/,""); printf "%-14s %-8s %s\n", p, op, $0}' "$f2")$'\n'
-  done
-  [ -n "${pct//[$'\n']/}" ] && { echo "--- IO latency percentiles (us) ---"; printf '%s' "$pct" | grep -v '^$'; } | tee -a "$out"
-  return 0
-}
-
-finish() {
-  fetch
-  echo
-  log "RESULTS  $PROTO / $TEST-$TNAME  (pods=$PODS layout=$LAYOUT)"
-  summarize
-  if declare -F post_summary >/dev/null; then post_summary | tee -a "$RUN_DIR/summary.txt"; fi
-  if has_targets && [ "$LAT" = 1 ]; then
-    local g ops mibs wa wp ra rp cpu rest v
-    while IFS=$'\t' read -r g ops mibs wa wp ra rp cpu rest; do
-      [ -n "$g" ] || continue
-      case "$(verdict "$TEST" "$wa" "$wp" "$ra" "$rp" "$cpu")" in
-        ok)     v="within the target" ;;
-        slo)    v="OVER the target" ;;
-        client) v="CLIENT-LIMITED (daemon CPU ${cpu}%): not a storage result" ;;
-      esac
-      printf 'TARGET %-14s read avg %s / p99 %s ms, write avg %s / p99 %s ms  ->  %s  (%s)\n' "$g" "$ra" "$rp" "$wa" "$wp" "$v" "$(slo_text "$TEST")"
-    done <<< "$(run_rows "$RUN_DIR")" | tee -a "$RUN_DIR/summary.txt"
-  fi
-  if declare -F cover_check >/dev/null; then cover_check | tee -a "$RUN_DIR/summary.txt"; fi
-  log "saved to: $RUN_DIR"
-  if [ "$KEEP" != 1 ]; then
-    log "KEEP=0: removing deployment $REL"
-    "$BENCH_DIR/cleanup.sh" "$PROTO" "RELEASES=$REL" >/dev/null
-  fi
-}
-
-# ------------------------------------------------------- protocol tests -----
+# Protocol tests (sourced after write_params_env so per-family defaults keep the exact params.env set).
 # shellcheck disable=SC1090
 source "$BENCH_DIR/lib/tests-$FAMILY.sh"
 # shellcheck disable=SC1090
 case "$TEST" in 14|15) source "$BENCH_DIR/lib/tests-ai.sh" ;; esac   # overrides run_test
 
-# ------------------------------------------------- dataset vs storage cache ---
-# dataset_bytes (defined by the tests-*.sh file): bytes the measured phase works on, 0 = not relevant
-cache_check() {
-  DATASET_BYTES=$(dataset_bytes 2>/dev/null || echo 0)
-  [ "${DATASET_BYTES:-0}" -gt 0 ] || return 0
-  if [ -z "$STORAGE_CACHE" ] || [ "$CACHE_CHECK" = off ]; then
-    log "dataset of this test: $(hr "$DATASET_BYTES") (set STORAGE_CACHE=<size> to check it against the storage cache)"
-    return 0
-  fi
-  local cache ratio; cache=$(to_bytes "$STORAGE_CACHE")
-  ratio=$(awk -v d="$DATASET_BYTES" -v c="$cache" 'BEGIN{ printf "%.1f", d/c }')
-  if awk -v r="$ratio" -v f="$CACHE_FACTOR" 'BEGIN{ exit !(r < f) }'; then
-    local msg="dataset $(hr "$DATASET_BYTES") is only ${ratio}x the storage cache ($STORAGE_CACHE), wanted >= ${CACHE_FACTOR}x: results will largely come from cache. $(dataset_hint)"
-    [ "$CACHE_CHECK" = fail ] && die "$msg (CACHE_CHECK=warn to run anyway)"
-    warn "$msg"
-  else
-    log "dataset $(hr "$DATASET_BYTES") = ${ratio}x the storage cache ($STORAGE_CACHE) - measures the media, not the cache"
-  fi
-}
 cache_check
-echo "DATASET_BYTES=$DATASET_BYTES" >> "$RUN_DIR/params.env"
+if [ "$PLAN" != 1 ]; then
+  echo "DATASET_BYTES=$DATASET_BYTES" >> "$RUN_DIR/params.env"
+fi
 
-# ------------------------------------------------------- async IO preflight ---
-# elbencho uses Linux libaio for --iodepth > 1. Container runtimes can block its syscalls with a
-# seccomp profile (error "Getting async IO events (io_getevents) failed ... Operation not permitted").
-# Sync IO (--iodepth 1) is not affected, and N threads x iodepth 1 gives the same concurrency.
-aio_emulate() {   # aio_emulate <threads-var> <iodepth-var>: iodepth N -> N x threads at iodepth 1
-  local t=${!1} q=${!2}
-  [ "$q" -gt 1 ] 2>/dev/null || return 0
-  local n=$(( t * q )); [ "$n" -le "$AIO_MAX_THREADS" ] || n=$AIO_MAX_THREADS
-  printf -v "$1" '%s' "$n"; printf -v "$2" '%s' 1
-}
-AIO_EMULATE=0
-aio_preflight() {
-  [ "$FAMILY" != s3 ] || return 0
-  case "$AIO" in native) return 0 ;; emulate) AIO_EMULATE=1 ;; auto) ;; *) die "AIO must be auto | emulate | native" ;; esac
-  if [ "$AIO" = auto ]; then
-    # only when this run uses libaio: IODEPTH > 1 (test 15 has its own KV_IODEPTH)
-    [ "${IODEPTH:-1}" -gt 1 ] 2>/dev/null || [ "$TEST" = 15 ] || return 0
-    local script out rc
-    if [ "$FAMILY" = block ]; then
-      script='elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive /dev/elbencho 2>&1'
-    else
-      script='f=/data/.aio-check-$$; elbencho -w -s 64k -b 4k --nolive $f >/dev/null 2>&1 && elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive $f 2>&1; rc=$?; rm -f $f; exit $rc'
-    fi
-    out=$($K exec "$FULL-0" -c elbencho -- sh -c "$script" 2>&1) && rc=0 || rc=$?
-    if [ "$rc" = 0 ]; then
-      log "async IO (libaio) works in the pods"
-      return 0
-    elif printf '%s' "$out" | grep -qi "async io"; then
-      AIO_EMULATE=1
-      warn "async IO (libaio) is blocked in the pods (usually a seccomp profile): $(printf '%s' "$out" | grep -i 'async io' | head -1 | cut -c1-200)"
-    else
-      warn "async IO check was inconclusive (exit $rc): $(printf '%s' "$out" | tail -1 | cut -c1-200) - continuing with native async IO"
-      return 0
-    fi
-  fi
-  if [ "$AIO_EMULATE" = 1 ]; then
-    # test 15 has no THREADS/IODEPTH of its own (it emulates KV_IODEPTH inside the test)
-    if [ -n "${THREADS:-}" ] && [ -n "${IODEPTH:-}" ]; then
-      local t0=$THREADS q0=$IODEPTH
-      aio_emulate THREADS IODEPTH
-      [ "$q0" -gt 1 ] 2>/dev/null && log "emulating async IO: THREADS=$t0 x IODEPTH=$q0 -> THREADS=$THREADS IODEPTH=1 (same concurrency per pod; AIO=native to disable)"
-    fi
-    echo "AIO_EMULATED=1" >> "$RUN_DIR/params.env"
-    warn "permanent fix: run the pods without a seccomp filter (see benchmarks/README.md, 'async IO blocked')"
-  fi
-}
+if [ "$PLAN" = 1 ]; then
+  plan_run_single
+  exit 0
+fi
 
 deploy
 if [ "$TEST" = deploy ]; then
-  case "$FAMILY" in
-    s3)    tgt="$BUCKET_PREFIX-1"; s3='$ELBENCHO_S3 '; ex="-d -w -t 8 -n 1 -N 1000 -s 4k -b 4k $tgt" ;;
-    block) tgt=/dev/elbencho; s3=""; ex="-w --direct --rand -t 8 --iodepth 16 -b 4k -s ${DEV_SIZE:-10g} $SHARE --timelimit 60 $tgt" ;;
-    *)     tgt="/data/f[1-$FILES]"; s3=""; ex="-r --direct --rand -t 8 --iodepth 16 -b 4k -s $FILE_SIZE $SHARE --timelimit 60 '$tgt'" ;;
-  esac
-  cat <<EOT
-
-$PODS elbencho daemons are up ($REL). Run elbencho by hand from the controller pod, which knows all daemons:
-
-  kubectl -n $NAMESPACE exec -it $CTL -- bash
-  elbencho ${s3}--hosts "\$ELBENCHO_HOSTS" $ex
-
-  ELBENCHO_HOSTS   all daemons (port 1611)$([ "$INSTANCES" = 2 ] && printf '\n  ELBENCHO_HOSTS_2 second service instance of every daemon (port 1612), for a second run at the same time')
-  target           $tgt$([ "$FAMILY" = s3 ] && printf '  (ELBENCHO_S3 = --s3endpoints/--s3key/--s3secret)')
-$([ "$FAMILY" != s3 ] && echo "  dataset          prepared by the suite: $([ "$FAMILY" = file ] && echo "/data/f1..f$FILES of $FILE_SIZE" || echo "the first $DEV_SIZE of /dev/elbencho") per daemon (if a test ran before)")
-$([ "$LAYOUT" = multi ] && [ "$FAMILY" != s3 ] && echo "  --nosvcshare     every daemon has its own volume / directory: each one works on the full path")
-
-Or a single daemon on its own:  kubectl -n $NAMESPACE exec -it $FULL-0 -c elbencho -- bash
-Remove everything:              ./benchmarks/cleanup.sh $PROTO
-EOT
+  print_deploy_instructions
   exit 0
 fi
 aio_preflight
+write_env_json
 RUN_FAILED=""   # set by a test that keeps going after a failed phase, so that finish() still saves the others
 run_test
 finish

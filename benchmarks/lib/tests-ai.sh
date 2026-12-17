@@ -14,7 +14,7 @@ S3=0; [ "$FAMILY" = s3 ] && S3=1
 if [ $S3 = 1 ]; then AI_BUCKET="$BUCKET_PREFIX-ai"; BASE="$AI_BUCKET"; else BASE=/data; fi
 
 # Create directories on the shared volume (any daemon pod sees the same volume)
-pod_mkdir() { [ $S3 = 1 ] || $K exec "$FULL-0" -c elbencho -- mkdir -p "$@"; }
+pod_mkdir() { if [ "${PLAN:-0}" = 1 ] || [ "$S3" = 1 ]; then return 0; fi; $K exec "$FULL-0" -c elbencho -- mkdir -p "$@"; }
 
 ai_mkbucket() { [ $S3 = 1 ] || return 0; eb mkbucket 0 ELBENCHO_HOSTS -d -t 1 "$AI_BUCKET"; }   # idempotent
 
@@ -55,20 +55,58 @@ train_test() {
   local tree=$REMOTE_DIR/train-tree.txt mix=${TRAIN_SIZE_MIX:-$sz:1}
   local ddir=$((TRAIN_SAMPLES / 1000 + 1))
   # treefile: optional dir lines (filesystems) + one line per sample with a size drawn from the mix
-  ctl "mkdir -p $REMOTE_DIR && echo '$mix' | tr ',' '\n' | awk -v n=$TRAIN_SAMPLES -v nd=$ddir -v s3=$S3 '
-    function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;else if(u==\"g\")v*=1073741824;return int(v)}
-    { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
-    END { srand(7); if (!s3) { print \"d ai\"; print \"d ai/train\"; for(d=0;d<nd;d++) printf \"d ai/train/d%d\\n\", d }
-          for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break }
-            printf \"f %d %s/d%d/s%d\\n\", s[j], (s3?\"train\":\"ai/train\"), i%nd, i } }' > $tree"
   local common=(--treefile "$tree")
   [ $S3 = 0 ] && [ "$TRAIN_DIRECT" = 1 ] && common+=(--direct --treeroundup 4096)
-  local total; total=$(ctl "awk '\$1==\"f\"{s+=\$2} END{print s}' $tree")
+  local total
+  if [ "${PLAN:-0}" = 1 ]; then
+    total=$(dataset_bytes)
+    plan_note "generate treefile $tree ($TRAIN_SAMPLES samples, ~$(hr "$total")) in controller pod"
+  else
+    ctl "mkdir -p $REMOTE_DIR && echo '$mix' | tr ',' '\n' | awk -v n=$TRAIN_SAMPLES -v nd=$ddir -v s3=$S3 '
+      function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;else if(u==\"g\")v*=1073741824;return int(v)}
+      { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
+      END { srand(7); if (!s3) { print \"d ai\"; print \"d ai/train\"; for(d=0;d<nd;d++) printf \"d ai/train/d%d\\n\", d }
+            for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break }
+              printf \"f %d %s/d%d/s%d\\n\", s[j], (s3?\"train\":\"ai/train\"), i%nd, i } }' > $tree"
+    total=$(ctl "awk '\$1==\"f\"{s+=\$2} END{print s}' $tree")
+  fi
   log "training dataset: $TRAIN_SAMPLES samples ($TRAIN_PRESET, ${TRAIN_SIZE_MIX:-$TRAIN_SAMPLE_SIZE}), $(hr "$total") total"
 
   ai_mkbucket
-  local sig="tree=$TRAIN_PRESET,$mix,n=$TRAIN_SAMPLES,direct=$TRAIN_DIRECT"
+  local sig="tree=$TRAIN_PRESET,$mix,n=$TRAIN_SAMPLES,direct=$TRAIN_DIRECT" do_prep=0
   if need_prepare ai-train "$sig"; then
+    do_prep=1
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-train: marker missing/changed or PREPARE=always)"; fi
+  elif [ "${PLAN:-0}" = 1 ]; then
+    if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-train: PREPARE=never)"
+    elif plan_marker_is_simulated ai-train; then plan_add_prep_note "no (ai-train: prepared earlier in this plan)"
+    else plan_add_prep_note "no (ai-train: marker matches; samples not exec-verified in PLAN=1)"; fi
+  elif [ "$PREPARE" != never ]; then
+    local fl sz1 p1 sz2 p2
+    fl=$(ctl "awk '\$1==\"f\"{if(!a){a=\$2 \" \" \$3} b=\$2 \" \" \$3} END{if(a) print a \" \" b}' $tree" </dev/null 2>/dev/null | tr -d '\r' || true)
+    read -r sz1 p1 sz2 p2 <<< "$fl"
+    if [ -z "${p1:-}" ] || [ -z "${p2:-}" ] || ! [[ ${sz1:-} =~ ^[0-9]+$ ]] || ! [[ ${sz2:-} =~ ^[0-9]+$ ]]; then
+      warn "AI training dataset validation failed (could not inspect treefile) - preparing again"
+      do_prep=1
+    elif [ "$S3" = 1 ]; then
+      if ! s3_stat_paths "$AI_BUCKET/$p1" "$AI_BUCKET/$p2"; then
+        warn "AI training dataset validation failed ($DS_VERIFY_ERR) - preparing again"
+        do_prep=1
+      else
+        log "AI training dataset already prepared and verified - skipping (PREPARE=always to force)"
+      fi
+    else
+      local vmode=exact msg
+      if [ "$TRAIN_DIRECT" = 1 ]; then vmode=roundup4k; fi
+      if ! msg=$(verify_files_pod "$FULL-0" "/data/$p1" "/data/$p2" "$sz1" "$sz2" "$vmode"); then
+        warn "AI training dataset validation failed ($msg) - preparing again"
+        do_prep=1
+      else
+        log "AI training dataset already prepared and verified - skipping (PREPARE=always to force)"
+      fi
+    fi
+  fi
+  if [ "$do_prep" = 1 ]; then
     log "writing the training dataset"
     eb prepare 0 ELBENCHO_HOSTS -d -w -t "${PREP_THREADS:-16}" "${common[@]}" -b "$([ $S3 = 1 ] && echo 16m || echo 1m)" "$BASE"
     ds_set ai-train "$sig"
@@ -104,7 +142,8 @@ train_test() {
   if [ "$RESTORE" = 1 ] && [ $last -gt 0 ]; then
     log "restore: all pods read checkpoint e$last"
     # shellcheck disable=SC2046
-    eb restore 1 ELBENCHO_HOSTS $(ck_args "$last" | sed 's/^-d -w /-r /; s/^-w /-r /')
+    if [ $S3 = 1 ]; then eb restore 1 ELBENCHO_HOSTS --s3fastget $(ck_args "$last" | sed 's/^-w /-r /')
+    else eb restore 1 ELBENCHO_HOSTS $(ck_args "$last" | sed 's/^-d -w /-r /'); fi
   fi
 }
 
@@ -138,9 +177,31 @@ inference_test() {
       local model
       if [ $S3 = 1 ]; then model="$AI_BUCKET/model/shard[1-$MODEL_SHARDS]"; else model="/data/ai-model/shard[1-$MODEL_SHARDS]"; pod_mkdir /data/ai-model; fi
       local d=(); [ $S3 = 0 ] && [ "$LOAD_DIRECT" = 1 ] && d=(--direct)
+      local do_prep=0 msg
       if need_prepare ai-model "$MODEL_SIZE/$MODEL_SHARDS"; then
+        do_prep=1
+        if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-model: marker missing/changed or PREPARE=always)"; fi
+      elif [ "${PLAN:-0}" = 1 ]; then
+        if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-model: PREPARE=never)"
+        elif plan_marker_is_simulated ai-model; then plan_add_prep_note "no (ai-model: prepared earlier in this plan)"
+        else plan_add_prep_note "no (ai-model: marker matches; shards not exec-verified in PLAN=1)"; fi
+      elif [ "$PREPARE" != never ]; then
+        if [ "$S3" = 1 ]; then
+          if ! s3_stat_paths "$AI_BUCKET/model/shard1" "$AI_BUCKET/model/shard$MODEL_SHARDS"; then
+            warn "AI model validation failed ($DS_VERIFY_ERR) - preparing again"; do_prep=1
+          else
+            log "AI model already prepared and verified - skipping (PREPARE=always to force)"
+          fi
+        elif ! msg=$(verify_files_pod "$FULL-0" "/data/ai-model/shard1" "/data/ai-model/shard$MODEL_SHARDS" "$shard" "$shard" exact); then
+          warn "AI model validation failed ($msg) - preparing again"; do_prep=1
+        else
+          log "AI model already prepared and verified - skipping (PREPARE=always to force)"
+        fi
+      fi
+      if [ "$do_prep" = 1 ]; then
         log "writing the model once ($MODEL_SIZE in $MODEL_SHARDS shards)"
-        eb prepare-model 0 ELBENCHO_HOSTS --numhosts 1 -w -t "$LOAD_THREADS" -s "$shard" -b 16m ${d[@]+"${d[@]}"} "$model"
+        local tr=(); if [ "$S3" = 0 ]; then tr=(--trunctosize); fi
+        eb prepare-model 0 ELBENCHO_HOSTS --numhosts 1 -w ${tr[@]+"${tr[@]}"} -t "$LOAD_THREADS" -s "$shard" -b 16m ${d[@]+"${d[@]}"} "$model"
         ds_set ai-model "$MODEL_SIZE/$MODEL_SHARDS"
       fi
       log "model load: $PODS replicas read the full model ($MODEL_SIZE) at the same time"
@@ -149,16 +210,44 @@ inference_test() {
     lookup)
       if [ $S3 = 1 ]; then
         local l=(-n 1 -N "$LOOKUP_OBJECTS" -s "$LOOKUP_OBJ_SIZE" -b "$LOOKUP_OBJ_SIZE" -t "$LOOKUP_THREADS" --s3objprefix index/)
+        local do_prep=0
         if need_prepare ai-index "s3,$LOOKUP_OBJ_SIZE,$LOOKUP_OBJECTS,$LOOKUP_THREADS"; then
+          do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-index: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-index: PREPARE=never)"
+          elif plan_marker_is_simulated ai-index; then plan_add_prep_note "no (ai-index: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-index: marker matches; objects not exec-verified in PLAN=1)"; fi
+        elif [ "$PREPARE" != never ]; then
+          local lr=$((LOOKUP_THREADS - 1)) lf=$((LOOKUP_OBJECTS - 1))
+          if ! s3_stat_paths "$AI_BUCKET/index/r0/d0/r0-f0" "$AI_BUCKET/index/r${lr}/d0/r${lr}-f${lf}"; then
+            warn "AI index validation failed ($DS_VERIFY_ERR) - preparing again"; do_prep=1
+          fi
+        fi
+        if [ "$do_prep" = 1 ]; then
           eb prepare-index 0 ELBENCHO_HOSTS --numhosts 1 -w "${l[@]}" "$AI_BUCKET"; ds_set ai-index "s3,$LOOKUP_OBJ_SIZE,$LOOKUP_OBJECTS,$LOOKUP_THREADS"
         fi
-        log "lookups: every replica GETs $LOOKUP_OBJ_SIZE objects of the shared index"
-        eb lookup 1 ELBENCHO_HOSTS --nosvcshare -r --s3fastget "${l[@]}" --timelimit "$DURATION" --infloop "$AI_BUCKET"
+        # --s3randobj: every GET picks a random object of the index (lookups do not walk the index in order, and
+        # the replicas do not read the same objects in lockstep); --randamount = how much each run may read in total
+        log "lookups: every replica GETs random $LOOKUP_OBJ_SIZE objects of the shared index"
+        eb lookup 1 ELBENCHO_HOSTS --nosvcshare -r --s3randobj --s3fastget "${l[@]}" \
+           --randamount "$(( LOOKUP_OBJECTS * LOOKUP_THREADS * $(to_bytes "$LOOKUP_OBJ_SIZE") * 1000 ))" --timelimit "$DURATION" --infloop "$AI_BUCKET"
       else
         pod_mkdir /data/ai-index
         local isz=$(( $(to_bytes "$INDEX_SIZE") / 4 / 1048576 * 1048576 ))
+        local do_prep=0 msg
         if need_prepare ai-index "file,$INDEX_SIZE"; then
-          eb prepare-index 0 ELBENCHO_HOSTS --numhosts 1 -w -t 8 -s "$isz" -b 1m --direct "/data/ai-index/idx[1-4]"; ds_set ai-index "file,$INDEX_SIZE"
+          do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-index: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-index: PREPARE=never)"
+          elif plan_marker_is_simulated ai-index; then plan_add_prep_note "no (ai-index: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-index: marker matches; files not exec-verified in PLAN=1)"; fi
+        elif [ "$PREPARE" != never ] && ! msg=$(verify_files_pod "$FULL-0" "/data/ai-index/idx1" "/data/ai-index/idx4" "$isz" "$isz" exact); then
+          warn "AI index validation failed ($msg) - preparing again"; do_prep=1
+        fi
+        if [ "$do_prep" = 1 ]; then
+          eb prepare-index 0 ELBENCHO_HOSTS --numhosts 1 -w --trunctosize -t 8 -s "$isz" -b 1m --direct "/data/ai-index/idx[1-4]"; ds_set ai-index "file,$INDEX_SIZE"
         fi
         log "lookups: every replica does random reads ($LOOKUP_BS_MIX) in the shared index, queue depth 1"
         eb lookup 1 ELBENCHO_HOSTS --nosvcshare -r --rand -b "$LOOKUP_BS_MIX" -t "$LOOKUP_THREADS" --iodepth 1 -s "$isz" --direct \
@@ -167,7 +256,21 @@ inference_test() {
     kvcache)
       if [ $S3 = 1 ]; then
         local k=(-n 1 -N "$KV_OBJECTS" -s "$KV_BS" -b "$KV_BS" -t "$KV_THREADS" --s3objprefix kv/)
+        local do_prep=0
         if need_prepare ai-kv "s3,$KV_BS,$KV_OBJECTS,$KV_THREADS,pods=$PODS"; then
+          do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-kv: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-kv: PREPARE=never)"
+          elif plan_marker_is_simulated ai-kv; then plan_add_prep_note "no (ai-kv: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-kv: marker matches; objects not exec-verified in PLAN=1)"; fi
+        elif [ "$PREPARE" != never ]; then
+          local lr=$((PODS * KV_THREADS - 1)) lf=$((KV_OBJECTS - 1))
+          if ! s3_stat_paths "$AI_BUCKET/kv/r0/d0/r0-f0" "$AI_BUCKET/kv/r${lr}/d0/r${lr}-f${lf}"; then
+            warn "AI kvcache validation failed ($DS_VERIFY_ERR) - preparing again"; do_prep=1
+          fi
+        fi
+        if [ "$do_prep" = 1 ]; then
           eb prepare-kv 0 ELBENCHO_HOSTS -w "${k[@]}" "$AI_BUCKET"; ds_set ai-kv "s3,$KV_BS,$KV_OBJECTS,$KV_THREADS,pods=$PODS"
         fi
         log "KV-cache offload: 50/50 GET/PUT of $KV_BS objects"
@@ -176,8 +279,19 @@ inference_test() {
       else
         pod_mkdir /data/ai-kv
         local ksz=$(( $(to_bytes "$KV_SIZE") / 8 / 1048576 * 1048576 ))
+        local do_prep=0 msg
         if need_prepare ai-kv "file,$KV_SIZE"; then
-          eb prepare-kv 0 ELBENCHO_HOSTS -w -t 8 -s "$ksz" -b 1m --direct "/data/ai-kv/kv[1-8]"; ds_set ai-kv "file,$KV_SIZE"
+          do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-kv: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-kv: PREPARE=never)"
+          elif plan_marker_is_simulated ai-kv; then plan_add_prep_note "no (ai-kv: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-kv: marker matches; files not exec-verified in PLAN=1)"; fi
+        elif [ "$PREPARE" != never ] && ! msg=$(verify_files_pod "$FULL-0" "/data/ai-kv/kv1" "/data/ai-kv/kv8" "$ksz" "$ksz" exact); then
+          warn "AI kvcache validation failed ($msg) - preparing again"; do_prep=1
+        fi
+        if [ "$do_prep" = 1 ]; then
+          eb prepare-kv 0 ELBENCHO_HOSTS -w --trunctosize -t 8 -s "$ksz" -b 1m --direct "/data/ai-kv/kv[1-8]"; ds_set ai-kv "file,$KV_SIZE"
         fi
         log "KV-cache offload: 50/50 random read/write of $KV_BS blocks"
         eb kvcache 1 ELBENCHO_HOSTS -w --rwmixpct 50 --rand -b "$KV_BS" -t "$KV_THREADS" --iodepth "$KV_IODEPTH" -s "$ksz" --direct \
@@ -195,7 +309,7 @@ post_summary() {
   for f in $(ls -tr "$RUN_DIR"/*.csv 2>/dev/null); do
     awk -F, -v ph="$(basename "$f" .csv)" -v pods="$PODS" -v req="${TRAIN_REQUIRED_MIBS:-}" -v msize="$(to_bytes "${MODEL_SIZE:-0}")" '
       NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-      $0 !~ /^[0-9]/ || ph ~ /^(prepare|mkbucket)/ || $(h["operation"]) ~ /DIRS|BUCKETS/ { next }
+      $0 !~ /^[0-9]/ || ph ~ /^(prepare|precond|mkbucket)/ || $(h["operation"]) ~ /DIRS|BUCKETS/ { next }
       { t=$(h["time ms [last]"])/1000; mib=$(h["MiB [last]"]); rate=$(h["MiB/s [last]"]); ent=$(h["entries [last]"]); eps=$(h["entries/s [last]"]) }
       ph ~ /^train-e/ { au=""; if (req!="") { k=100*rate/pods/req; au=sprintf("  keep-up %.0f%% of %s MiB/s per pod %s", k, req, (k>=97?"(storage keeps up)":"(STORAGE IS THE BOTTLENECK)")) }
                         printf "%-10s epoch time %8.1f s   %10s samples/s   %8s MiB/s%s\n", ph, t, eps, rate, au }

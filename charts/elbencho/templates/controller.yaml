@@ -19,6 +19,10 @@ spec:
         app.kubernetes.io/name: {{ include "elbencho.name" . }}-ctl
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: controller
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       terminationGracePeriodSeconds: 5
       {{- with .Values.imagePullSecrets }}

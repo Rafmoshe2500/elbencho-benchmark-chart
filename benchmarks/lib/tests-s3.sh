@@ -15,7 +15,7 @@ dataset_bytes() {
   case "$TEST" in
     01|02|08|09|03|04|16) echo $(( OBJECTS * THREADS * PODS * $(to_bytes "$OBJ_SIZE") )) ;;   # the part this run touches
     05|06|07)    echo $(( MIX_OBJECTS * $(mix_avg "$BS_MIX") )) ;;
-    10)          echo $(( 1000 * PODS * $(to_bytes "$BS") )) ;;
+    10)          echo $(( 1000 * LAT_EFF_PODS * $(to_bytes "$BS") )) ;;
     pgd)         local lo hi; read -r lo hi <<< "$(pgd_range "$OBJ_CLASS")"; echo $(( PGD_OBJECTS * (lo + hi) / 2 )) ;;
     *)           echo 0 ;;
   esac
@@ -35,16 +35,79 @@ mkbuckets() {   # always (idempotent, cheap): buckets may have been deleted outs
 # ranks are split into pods and threads (verified with elbencho 3.3-3, several buckets). So a run with fewer
 # pods/threads reads a subset of a larger dataset, and a new prepare is needed only when a run needs MORE
 # ranks than exist. Sweeps over THREADS / PODS therefore do not rewrite the dataset at every step.
-need_prepare_ranks() {   # need_prepare_ranks <kind> <signature without ranks>
+need_prepare_ranks() {   # need_prepare_ranks <kind> <signature without ranks> [want_ranks]
+  local want=${3:-$((PODS * THREADS))}
   case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
+  ds_content_ok "$1" || return 0
   local cur; cur=$(ds_get "$1")
-  [ "${cur%,ranks=*}" = "$2" ] && [ "${cur##*,ranks=}" -ge $((PODS * THREADS)) ] 2>/dev/null && return 1
+  if [ "${cur%,ranks=*}" = "$2" ] && [ "${cur##*,ranks=}" -ge "$want" ] 2>/dev/null; then return 1; fi
   return 0
+}
+
+s3_bucket_for_rank() {   # s3_bucket_for_rank <rank>
+  if [ "$LAYOUT" = single ]; then
+    echo "$BUCKET_PREFIX-single"
+  else
+    echo "$BUCKET_PREFIX-$(( ($1 % BUCKETS) + 1 ))"
+  fi
+}
+
+# Cheap existence probe of one or more bucket/key paths via elbencho --stat (run via the controller).
+s3_stat_paths() {
+  local script="" p prev="" miss
+  for p in "$@"; do
+    if [ "$p" = "$prev" ]; then continue; fi
+    prev=$p
+    # Separate call per path: elbencho --stat rejects two paths in different buckets in one invocation.
+    script+=$(printf 'timeout 30 elbencho %s --hosts "${ELBENCHO_HOSTS%%%%,*}" --nolive --stat -t 1 %q >/dev/null 2>&1 || { echo %q; exit 1; }' "$S3_AUTH" "$p" "$p")$'\n'
+  done
+  if [ -z "$script" ]; then return 0; fi
+  if ! miss=$(ctl "$script" </dev/null 2>/dev/null | tr -d '\r' | tail -1); then
+    DS_VERIFY_ERR="missing or unreadable object '${miss:-$1}'"
+    return 1
+  fi
+  return 0
+}
+
+s3_verify_ranks() {   # s3_verify_ranks <prefix-with-trailing-slash> <n_obj_per_rank> <total_ranks>
+  local pfx=$1 n=$2 ranks=$3 lr lf b1 b2
+  lr=$(( ranks - 1 )); if [ "$lr" -lt 0 ]; then lr=0; fi
+  lf=$(( n - 1 )); if [ "$lf" -lt 0 ]; then lf=0; fi
+  b1=$(s3_bucket_for_rank 0)
+  b2=$(s3_bucket_for_rank "$lr")
+  s3_stat_paths "$b1/${pfx}r0/d0/r0-f0" "$b2/${pfx}r${lr}/d0/r${lr}-f${lf}"
+}
+
+s3_need_prepare_ranks() {   # s3_need_prepare_ranks <kind> <sig> <prefix> <n_obj> <ranks>
+  if [ "${PLAN:-0}" = 1 ]; then
+    if need_prepare_ranks "$1" "$2" "$5"; then
+      plan_add_prep_note "yes ($1: marker missing/changed or PREPARE=always for $2, ranks>=$5)"
+      return 0
+    fi
+    if [ "$PREPARE" = never ]; then
+      plan_add_prep_note "no ($1: PREPARE=never)"
+      return 1
+    fi
+    if plan_marker_is_simulated "$1"; then
+      plan_add_prep_note "no ($1: prepared earlier in this plan)"
+      return 1
+    fi
+    plan_add_prep_note "no ($1: marker matches $2; objects not exec-verified in PLAN=1)"
+    return 1
+  fi
+  if need_prepare_ranks "$1" "$2" "$5"; then return 0; fi
+  if [ "$PREPARE" = never ]; then return 1; fi
+  if ! s3_verify_ranks "$3" "$4" "$5"; then
+    warn "S3 dataset '$1' validation failed ($DS_VERIFY_ERR) - preparing again"
+    return 0
+  fi
+  log "S3 dataset '$1' already prepared and verified ($2) - skipping (PREPARE=always to force)"
+  return 1
 }
 
 prepare_iops() {
   local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS"
-  if need_prepare_ranks "iops-$LAYOUT" "$sig"; then
+  if s3_need_prepare_ranks "iops-$LAYOUT" "$sig" "iops/" "$OBJECTS" "$((PODS * THREADS))"; then
     # a THREADS ladder (test 17) names its highest step, so that the small objects are written only once
     local pt=$THREADS; [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
     log "preparing $((OBJECTS*pt*PODS)) objects of $OBJ_SIZE"
@@ -56,7 +119,7 @@ prepare_iops() {
 prepare_tput() {
   local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS,b=$BS"
   local pt=$THREADS; [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
-  if need_prepare_ranks tput "$sig"; then
+  if s3_need_prepare_ranks tput "$sig" "tput/" "$OBJECTS" "$((PODS * THREADS))"; then
     log "preparing $((OBJECTS*pt*PODS)) objects of $OBJ_SIZE"
     eb prepare 0 ELBENCHO_HOSTS -w -t "$pt" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "$BUCKETS_PATH"
     ds_set tput "$sig,ranks=$((PODS * pt))"
@@ -74,12 +137,36 @@ mix_test() {
   maxb=$(echo "$BS_MIX" | tr ',' '\n' | cut -d: -f1 | awk '
     function b(x){u=tolower(substr(x,length(x)));n=x+0;if(u=="k")n*=1024;else if(u=="m")n*=1048576;else if(u=="g")n*=1073741824;return n}
     {v=b($1); if(v>m)m=v} END{print m}')
-  ctl "mkdir -p $REMOTE_DIR && echo '$BS_MIX' | tr ',' '\n' | awk -v n=$MIX_OBJECTS '
-    function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;return v}
-    { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
-    END { srand(42); for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
-  local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS"
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_note "generate treefile $tree ($MIX_OBJECTS objects of $BS_MIX) in controller pod"
+  else
+    ctl "mkdir -p $REMOTE_DIR && echo '$BS_MIX' | tr ',' '\n' | awk -v n=$MIX_OBJECTS '
+      function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;return v}
+      { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
+      END { srand(42); for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
+  fi
+  local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS" do_prep=0 last_i
   if need_prepare "$prefix" "$sig"; then
+    do_prep=1
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes ($prefix: marker missing/changed or PREPARE=always for $sig)"; fi
+  elif [ "$PREPARE" = never ]; then
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "no ($prefix: PREPARE=never)"; fi
+  elif [ "${PLAN:-0}" = 1 ]; then
+    if plan_marker_is_simulated "$prefix"; then
+      plan_add_prep_note "no ($prefix: prepared earlier in this plan)"
+    else
+      plan_add_prep_note "no ($prefix: marker matches $sig; objects not exec-verified in PLAN=1)"
+    fi
+  else
+    last_i=$((MIX_OBJECTS - 1))
+    if ! s3_stat_paths "$BUCKETS_PATH/$prefix/r/d0/o0" "$BUCKETS_PATH/$prefix/r/d$((last_i % 100))/o$last_i"; then
+      warn "S3 dataset '$prefix' validation failed ($DS_VERIFY_ERR) - preparing again"
+      do_prep=1
+    else
+      log "S3 dataset '$prefix' already prepared and verified ($sig) - skipping (PREPARE=always to force)"
+    fi
+  fi
+  if [ "$do_prep" = 1 ]; then
     log "preparing $MIX_OBJECTS objects with sizes $BS_MIX"
     eb prepare 0 ELBENCHO_HOSTS -w -t "$THREADS" --treefile "$tree" -b "$maxb" --s3objprefix "$prefix/r/" "$BUCKETS_PATH"
     ds_set "$prefix" "$sig"
@@ -88,7 +175,7 @@ mix_test() {
   local wt=$(( THREADS - rt )); [ "$wt" -lt 1 ] && wt=1
   log "mixed run: $rt reader + $wt writer threads per daemon, object sizes $BS_MIX"
   local rd wr
-  rd=$(eb_cmd mix-read 1 ELBENCHO_HOSTS -r --s3fastget -t "$rt" --treefile "$tree" -b "$maxb" --s3objprefix "$prefix/r/" "${TIMED[@]}" --start '$S' "$BUCKETS_PATH")
+  rd=$(eb_cmd mix-read 1 ELBENCHO_HOSTS -r --s3fastget -t "$rt" --treefile "$tree" --treerand -b "$maxb" --s3objprefix "$prefix/r/" "${TIMED[@]}" --start '$S' "$BUCKETS_PATH")
   wr=$(eb_cmd mix-write 1 ELBENCHO_HOSTS_2 -w -t "$wt" --treefile "$tree" -b "$maxb" --s3objprefix "$prefix/w/" "${TIMED[@]}" --start '$S' "$BUCKETS_PATH")
   eb_pair mix-read "$rd" mix-write "$wr"   # common start after the treefile reached every daemon
 }
@@ -105,10 +192,20 @@ pgd_test() {
   tree=/tmp/eb/pgd-tree-$RUN_ID.txt
   pfx="pgd/${MATRIX_ID:-$RUN_ID}/$OBJ_CLASS-p$PODS-t$THREADS/"
   eb mkbucket-matrix 0 ELBENCHO_HOSTS -d -t 1 "$bucket"
-  out=$(ctl "mkdir -p /tmp/eb && awk -v n=$PGD_OBJECTS -v lo=$lo -v hi=$hi -v seed=$(( ${MATRIX_SEED:-42} + PODS * 100 + THREADS )) -v f=$tree '$PGD_AWK'")
-  read -r nobj PGD_BYTES <<< "$out"
-  [ "${nobj:-0}" = "$PGD_OBJECTS" ] && [ "${PGD_BYTES:-0}" -gt 0 ] 2>/dev/null || die "creating the object list in the controller pod failed: $out"
-  echo "PGD_BYTES=$PGD_BYTES" >> "$RUN_DIR/params.env"
+  if [ "${PLAN:-0}" = 1 ]; then
+    PGD_BYTES=$(( PGD_OBJECTS * (lo + hi) / 2 ))
+    plan_note "generate treefile $tree ($PGD_OBJECTS objects, $(hr "$lo") - $(hr "$hi"), ~$(hr "$PGD_BYTES")) in controller pod"
+    if [ "$MATRIX_MODE" = time ] && [ "$phases" != delete ]; then
+      plan_add_prep_note "yes (pgd time mode writes $PGD_OBJECTS $OBJ_CLASS objects once before measured PUT/GET)"
+    else
+      plan_add_prep_note "no (pgd $MATRIX_MODE mode, phases=$phases)"
+    fi
+  else
+    out=$(ctl "mkdir -p /tmp/eb && awk -v n=$PGD_OBJECTS -v lo=$lo -v hi=$hi -v seed=$(( ${MATRIX_SEED:-42} + PODS * 100 + THREADS )) -v f=$tree '$PGD_AWK'")
+    read -r nobj PGD_BYTES <<< "$out"
+    [ "${nobj:-0}" = "$PGD_OBJECTS" ] && [ "${PGD_BYTES:-0}" -gt 0 ] 2>/dev/null || die "creating the object list in the controller pod failed: $out"
+    echo "PGD_BYTES=$PGD_BYTES" >> "$RUN_DIR/params.env"
+  fi
   log "$PGD_OBJECTS objects, $(hr "$PGD_BYTES") in total (avg $(hr $(( PGD_BYTES / PGD_OBJECTS )))), prefix $bucket/$pfx (phases: $phases)"
   c=(-t "$THREADS" --treefile "$tree" --treerand -b "$hi" --s3objprefix "$pfx" --lathisto --cpu)
   local tp=() td=() left=0 done_n
@@ -135,8 +232,12 @@ pgd_test() {
   if [ "$phases" != put-get ] && [ -z "$RUN_FAILED" ]; then
     if ! eb delete 1 ELBENCHO_HOSTS -F "${c[@]}" ${td[@]+"${td[@]}"} "$bucket"; then RUN_FAILED=delete
     elif [ "$MATRIX_MODE" = time ]; then   # DELETE stopped by the time limit: the rest is removed below
-      done_n=$(ctl "cat $REMOTE_DIR/delete.csv" 2>/dev/null | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next } /^[0-9]/ { print $(h["entries [last]"]); exit }')
-      [ "${done_n:-0}" -ge "$PGD_OBJECTS" ] 2>/dev/null || { left=1; log "DELETE reached the ${DURATION}s limit after ${done_n:-?} of $PGD_OBJECTS objects"; }
+      if [ "${PLAN:-0}" = 1 ]; then
+        plan_note "if DELETE stops at ${DURATION}s before $PGD_OBJECTS objects, remaining objects are removed (unmeasured)"
+      else
+        done_n=$(ctl "cat $REMOTE_DIR/delete.csv" 2>/dev/null | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next } /^[0-9]/ { print $(h["entries [last]"]); exit }')
+        [ "${done_n:-0}" -ge "$PGD_OBJECTS" ] 2>/dev/null || { left=1; log "DELETE reached the ${DURATION}s limit after ${done_n:-?} of $PGD_OBJECTS objects"; }
+      fi
     fi
   fi
   if [ -n "$RUN_FAILED" ] || [ "$left" = 1 ]; then
@@ -150,7 +251,7 @@ pgd_test() {
       warn "leaving any written objects under $bucket/$pfx (no deletes during the PUT/GET pass)"
     fi
   fi
-  ctl "rm -f $tree" || true
+  if [ "${PLAN:-0}" != 1 ]; then ctl "rm -f $tree" || true; fi
 }
 
 # awk functions: ISO 8601 time ("2026-11-23T06:29:16.557+0000") <-> epoch seconds (no mktime / strftime in mawk)
@@ -301,38 +402,77 @@ post_summary() {
   [ "$TEST" = pgd ] && { matrix_rows; return 0; }
   [ -f "$RUN_DIR/mix-read.csv" ] && [ -f "$RUN_DIR/mix-write.csv" ] || return 0
   awk -F, 'FNR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $0~/^[0-9]/{o=$(h["IOPS [first]"]); m=$(h["MiB/s [first]"]); if(FILENAME~/read/){r+=o;rm+=m}else{w+=o;wm+=m}}
-    END{t=r+w; printf "COMBINED  ops/s read=%d write=%d total=%d  (read share %.1f%%)  MiB/s read=%d write=%d total=%d\n", r,w,t,(t?100*r/t:0),rm,wm,rm+wm}' \
-    "$RUN_DIR/mix-read.csv" "$RUN_DIR/mix-write.csv"
+    END{t=r+w; sh=(t?100*r/t:0); printf "COMBINED  ops/s read=%d write=%d total=%d  (read share %.1f%%)  MiB/s read=%d write=%d total=%d\n", r,w,t,sh,rm,wm,rm+wm
+      # READ_PCT splits the THREADS (readers / writers), not the requests: faster GETs give more than READ_PCT % reads
+      if (t && want>0 && want<100 && (sh-want > 5 || want-sh > 5)) printf "NOTE      the request mix is %.0f/%.0f, not the %d/%d thread split: reads and writes have different latencies. For a %d%% request mix set READ_PCT=%d (estimate)\n", sh, 100-sh, want, 100-want, want, (sh>0 && sh<100 && want>0 && want<100) ? int(0.5 + 100/(1 + ((100-want)/want)^2 * sh/(100-sh))) : want}' \
+    want="$READ_PCT" "$RUN_DIR/mix-read.csv" "$RUN_DIR/mix-write.csv"
+}
+
+# WRITE_MODE=fresh (tests 01 03 09): every PUT creates a key that never existed. Overwriting a key costs many object
+# stores more (old version / garbage collection, versioning) or less (no new index entry) than a new one, so the
+# two are measured separately. The objects of the run go to their own prefix, are written ONCE (no loop, at most
+# DURATION s) and removed afterwards (not measured; keys that were never written count as deleted).
+s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
+  local p="fresh/$RUN_ID/" rc=0 nb=$BUCKETS
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_add_prep_note "no (WRITE_MODE=fresh writes new keys under <bucket>/$p and removes them afterwards)"
+  fi
+  log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s), removed afterwards"
+  eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "$@" --s3objprefix "$p" --timelimit "$DURATION" "$BUCKETS_PATH" || rc=$?
+  # Remove every object under the prefix, whatever each thread managed to write: list + DeleteObjects (batches of
+  # 1000) from one daemon, one thread per bucket. S3 without DeleteObjects: key by key over all -N keys of every thread.
+  [ "$LAYOUT" = single ] && nb=1
+  log "removing the objects of the fresh run (not measured): list + delete everything under <bucket>/$p"
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_add_untimed prep "fresh-cleanup"
+    plan_record_step "fresh-cleanup" unmeasured 0 0 "untimed" \
+      "elbencho \$ELBENCHO_S3 --hosts \"\${ELBENCHO_HOSTS%%,*}\" -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" prep
+    return 0
+  fi
+  if ! ctl_run "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" --nolive -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" \
+       >> "$RUN_DIR/console.log" 2>&1; then
+    warn "multi-object delete failed - deleting key by key"
+    eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
+      || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"
+    ctl "rm -f $REMOTE_DIR/fresh-cleanup.csv $REMOTE_DIR/fresh-cleanup.txt" || true   # not a result
+  fi
+  return $rc
 }
 
 run_test() {
   [ "$TEST" = pgd ] && { pgd_test; return 0; }   # its own bucket (custom tree mode: one bucket)
   mkbuckets
   case "$TEST" in
-    01|09) eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
+    01|09) if [ "$WRITE_MODE" = fresh ]; then s3_fresh -n 1 -N "${OBJECTS:-1}" -s "$OBJ_SIZE" -b "$OBJ_SIZE"
+           else prepare_iops   # overwrite: every PUT replaces an existing object (the same keys in a loop)
+                eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH"; fi ;;
     02|08) prepare_iops
-           eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3fastget -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
-    03)    eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH" ;;
+           eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3randobj --s3fastget -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" \
+              --randamount "$(( $(dataset_bytes) * 1000 ))" "${TIMED[@]}" "$BUCKETS_PATH" ;;
+    03)    if [ "$WRITE_MODE" = fresh ]; then s3_fresh -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS"
+           else prepare_tput
+                eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH"; fi ;;
     04)    prepare_tput
            eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3fastget -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH" ;;
     05|06|07) mix_test ;;
     10)    local l=(-t 1 -n 1 -N 1000 -s "$BS" -b "$BS" --s3objprefix lat/)
-           # The GET phase reads all 1000 objects of every daemon. The timed PUT phase may stop before it has
+           local lp=$LAT_EFF_PODS
+           # The GET phase reads all 1000 objects of every active daemon. The timed PUT phase may stop before it has
            # written them all (a slow S3 needs > DURATION for 1000 PUTs), so write them once beforehand.
            local sig="$BUCKETS_PATH,obj=$BS"
-           local cur; cur=$(ds_get lat)   # one thread per daemon here, so the marker counts daemons
-           if [ "$PREPARE" = always ] || { [ "$PREPARE" != never ] && ! { [ "${cur%,ranks=*}" = "$sig" ] && [ "${cur##*,ranks=}" -ge "$PODS" ] 2>/dev/null; }; }; then
-             log "preparing $((1000 * PODS)) objects of $BS for the GET phase"
-             eb prepare 0 ELBENCHO_HOSTS -w -t 1 -n 1 -N 1000 -s "$BS" -b "$BS" --s3objprefix lat/ "$BUCKETS_PATH"
-             ds_set lat "$sig,ranks=$PODS"
+           if s3_need_prepare_ranks lat "$sig" "lat/" 1000 "$lp"; then
+             log "preparing $((1000 * lp)) objects of $BS for the GET phase"
+             eb prepare 0 "$LAT_HOSTS" -w -t 1 -n 1 -N 1000 -s "$BS" -b "$BS" --s3objprefix lat/ "$BUCKETS_PATH"
+             ds_set lat "$sig,ranks=$lp"
            fi
-           eb lat-put 1 ELBENCHO_HOSTS -w "${l[@]}" "${TIMED[@]}" "$BUCKETS_PATH"
-           eb lat-get 1 ELBENCHO_HOSTS -r --s3fastget "${l[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
+           lat_log
+           eb lat-put 1 "$LAT_HOSTS" -w "${l[@]}" "${TIMED[@]}" "$BUCKETS_PATH"
+           eb lat-get 1 "$LAT_HOSTS" -r --s3randobj --s3fastget "${l[@]}" --randamount "$(( $(dataset_bytes) * 1000 ))" "${TIMED[@]}" "$BUCKETS_PATH" ;;
     16)    # random byte-range GETs inside large objects (analytics engines reading Parquet/ORC)
            local r=(-n 1 -N "$OBJECTS" -s "$OBJ_SIZE" --s3objprefix range/)
            local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS"
            local pt=$THREADS; [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
-           if need_prepare_ranks range "$sig"; then
+           if s3_need_prepare_ranks range "$sig" "range/" "$OBJECTS" "$((PODS * THREADS))"; then
              log "preparing $((OBJECTS*pt*PODS)) objects of $OBJ_SIZE"
              eb prepare 0 ELBENCHO_HOSTS -w -t "$pt" "${r[@]}" -b 16m "$BUCKETS_PATH"
              ds_set range "$sig,ranks=$((PODS * pt))"
