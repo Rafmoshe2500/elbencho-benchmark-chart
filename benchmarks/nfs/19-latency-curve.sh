@@ -5,5 +5,5 @@
 #
 # usage: ./19-latency-curve.sh [KEY=VALUE ...]      e.g.  ./19-latency-curve.sh NFS_SERVER=10.0.0.10 NFS_PATH=/export/bench SWEEP_TEST=01
 # test tunables:     SWEEP_TEST CURVE_PCTS (+ all tunables of the swept test: PODS THREADS IODEPTH BS ...)
-# general:           NAMESPACE CPU MEMORY NODE_SELECTOR PREPARE KEEP WARMUP REPEATS EXTRA_ARGS  (see ../README.md)
+# general:           NAMESPACE CPU MEMORY NODE_SELECTOR PREPARE KEEP WARMUP EXTRA_ARGS NET_GBPS  (see ../README.md; REPEATS does not apply)
 exec "$(dirname "$0")/../lib/run.sh" nfs 19 "$@"

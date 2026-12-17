@@ -98,7 +98,7 @@ scale_down ""
     { k=$1; if (!(k in seen)) { seen[k]=1; ord[++n]=k } row[k, $2]=$0; if ($2==first) base[k]=$($3+4) }
     END { for (i=1;i<=n;i++) for (y=1;y<=nl;y++) { if (!((ord[i], L[y]) in row)) continue
             split(row[ord[i], L[y]], f, "\t"); b=base[ord[i]]; mv=f[f[3]+4]
-            v=f[4]; if (v=="slo") v="OVER TARGET"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="failed") v="FAILED"
+            v=f[4]; if (v=="slo") v="OVER TARGET"; else if (v=="client") v="CLIENT-LIMITED"; else if (v=="net") v="NET-LIMITED"; else if (v=="failed") v="FAILED"
             rel=(f[2]==first || b+0==0) ? "-" : sprintf("%+.0f%%", 100*(mv-b)/b)
             printf "%-8s %-12s %11s %9s %8s %8s %8s %8s %-14s %-14s %s\n", f[1], f[2], f[6], f[7], f[10], f[11], f[8], f[9], f[13]"/"f[14]"/"f[15], v, rel } }' "$OUT"
   echo "(ops/s decides for IOPS tests, MiB/s for 03/04; 'vs' compares that number with the first system)"

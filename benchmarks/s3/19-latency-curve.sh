@@ -5,5 +5,5 @@
 #
 # usage: ./19-latency-curve.sh [KEY=VALUE ...]      e.g.  ./19-latency-curve.sh S3_ENDPOINT=http://s3:9000 S3_SECRET_NAME=s3-creds SWEEP_TEST=01
 # test tunables:     SWEEP_TEST CURVE_PCTS (+ all tunables of the swept test: PODS THREADS IODEPTH BS ...)
-# general:           NAMESPACE CPU MEMORY NODE_SELECTOR PREPARE KEEP WARMUP REPEATS EXTRA_ARGS  (see ../README.md)
+# general:           NAMESPACE CPU MEMORY NODE_SELECTOR PREPARE KEEP WARMUP EXTRA_ARGS NET_GBPS  (see ../README.md; REPEATS does not apply)
 exec "$(dirname "$0")/../lib/run.sh" s3 19 "$@"

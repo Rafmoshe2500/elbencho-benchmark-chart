@@ -313,22 +313,20 @@ post_summary() {
 # two are measured separately. The objects of the run go to their own prefix, are written ONCE (no loop, at most
 # DURATION s) and removed afterwards (not measured; keys that were never written count as deleted).
 s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
-  local p="fresh/$RUN_ID/" rc=0
+  local p="fresh/$RUN_ID/" rc=0 nb=$BUCKETS
   log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s), removed afterwards"
   eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "$@" --s3objprefix "$p" --timelimit "$DURATION" "$BUCKETS_PATH" || rc=$?
-  # delete only about as many keys per thread as were written (a time-limited run writes far fewer than -N):
-  # written objects / (pods x threads) x 2 for slower and faster threads, at most -N
-  local a=("$@") i wrote per
-  wrote=$(ctl "cat $REMOTE_DIR/$TNAME.csv" 2>/dev/null | awk -F, 'NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next } { print $(h["entries [last]"])+0; exit }') || wrote=
-  for i in "${!a[@]}"; do
-    if [ "${a[$i]}" = -N ] && [ "${wrote:-0}" -gt 0 ] 2>/dev/null; then
-      per=$(( wrote * 2 / (PODS * THREADS) + 16 )); if [ "$per" -lt "${a[$((i + 1))]}" ]; then a[$((i + 1))]=$per; fi
-    fi
-  done
-  log "removing the objects of the fresh run (not measured, up to ${per:-all} keys per thread)"
-  eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "${a[@]}" --s3objprefix "$p" "$BUCKETS_PATH" \
-    || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"
-  ctl "rm -f $REMOTE_DIR/fresh-cleanup.csv $REMOTE_DIR/fresh-cleanup.txt" || true   # not a result
+  # Remove every object under the prefix, whatever each thread managed to write: list + DeleteObjects (batches of
+  # 1000) from one daemon, one thread per bucket. S3 without DeleteObjects: key by key over all -N keys of every thread.
+  [ "$LAYOUT" = single ] && nb=1
+  log "removing the objects of the fresh run (not measured): list + delete everything under <bucket>/$p"
+  if ! ctl_run "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" --nolive -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" \
+       >> "$RUN_DIR/console.log" 2>&1; then
+    warn "multi-object delete failed - deleting key by key"
+    eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
+      || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"
+    ctl "rm -f $REMOTE_DIR/fresh-cleanup.csv $REMOTE_DIR/fresh-cleanup.txt" || true   # not a result
+  fi
   return $rc
 }
 

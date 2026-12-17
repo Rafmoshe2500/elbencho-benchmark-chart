@@ -162,7 +162,7 @@ NIC stops it too (`NET-LIMITED`).
 `SWEEP_TEST` (default 02) runs unlimited first (= 100 %), then once per `CURVE_PCTS` value (default `10 25 50 75 90`)
 with every thread rate-limited to that share of the measured MiB/s. One table, `results/curve-<time>.txt`:
 avg / p50 / p99 / p99.9 at every load. The load where p99 starts to climb (the knee) is the load to plan with.
-Use `IODEPTH=1` and more `THREADS`: with iodepth > 1 the rate limiter sends requests in bursts and elbencho drops some of them from the latency statistics (the run warns).
+Default here: `THREADS=32 IODEPTH=1`. Keep `IODEPTH=1` and raise `THREADS` for more load: with iodepth > 1 the rate limiter sends requests in bursts and elbencho drops some of them from the latency statistics (the run warns).
 
 ```bash
 ./benchmarks/raw-block/19-latency-curve.sh $B SWEEP_TEST=02 THREADS=32 IODEPTH=1            # 4k random read at 10 25 50 75 90 % of the max
