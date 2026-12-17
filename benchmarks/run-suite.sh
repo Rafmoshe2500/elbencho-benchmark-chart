@@ -11,10 +11,17 @@ args=()
 for kv in "$@"; do case $kv in TESTS=*) TESTS=${kv#TESTS=} ;; CONTINUE=*) CONTINUE=${kv#CONTINUE=} ;; *) args+=("$kv") ;; esac; done
 [ -n "$TESTS" ] || TESTS=$(cd "$D/$P" && ls [01][0-9]-*.sh | grep -vE "^1[2-57-9]-" | cut -c1-2 | tr "\n" " ")
 failed=""
+prev_wrote=0; prev_name=""
 for t in $TESTS; do
   echo; echo "================= $P test $t ================="
-  if ! "$D/lib/run.sh" "$P" "$t" ${args[@]+"${args[@]}"}; then
-    failed="$failed $t"; [ "${CONTINUE:-0}" = 1 ] || break
+  if ! env PREV_PHASE_WROTE="$prev_wrote" PREV_PHASE_NAME="$prev_name" "$D/lib/run.sh" "$P" "$t" ${args[@]+"${args[@]}"}; then
+    failed="$failed $t"
+    if [ "${CONTINUE:-0}" != 1 ]; then break; fi
+  else
+    case "$t" in
+      01|03|05|06|07|09|10) prev_wrote=1; prev_name="test-$t" ;;
+      02|04|08|16) prev_wrote=0; prev_name="test-$t" ;;
+    esac
   fi
 done
 echo; echo "summary of all runs: $D/results/summary.csv"

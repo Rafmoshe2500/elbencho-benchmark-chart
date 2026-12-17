@@ -151,6 +151,8 @@ command -v helm >/dev/null || die "helm not found"
 : "${EXTRA_ARGS:=}"            # extra elbencho args for the measured phases
 # Measurement quality (see README "Methodology"):
 : "${WARMUP:=}"                # s of unmeasured load before every timed measured phase (same args). Default 30, 0 for test 18
+: "${COOLDOWN:=0}"             # s to wait between a write phase / prepare and a following read phase (0 = off)
+: "${COOLDOWN_CMD:=}"          # optional command polled on the operator host until exit 0 or COOLDOWN timeout
 : "${REPEATS:=1}"              # run the measured part N times: median / min / max / CoV per phase (prepare runs once)
 : "${STEADY_COV:=10}"          # a phase is "unsteady" when the per-interval rate varies more than this % (CoV) ...
 : "${STEADY_DRIFT:=10}"        # ... or the last third differs from the first third by more than this %
@@ -500,6 +502,10 @@ for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/nul
 [[ $NET_MAX_PCT =~ ^[0-9]+$ ]] && [ "$NET_MAX_PCT" -ge 1 ] && [ "$NET_MAX_PCT" -le 100 ] || die "NET_MAX_PCT must be a whole percent 1..100, got '$NET_MAX_PCT'"
 [ -z "$NET_GBPS" ] || [[ $NET_GBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || die "NET_GBPS must be a number of Gbit/s (e.g. 25), got '$NET_GBPS'"
 [[ $LAT_PODS == all ]] || [[ $LAT_PODS =~ ^[1-9][0-9]*$ ]] || die "LAT_PODS must be a positive integer or 'all', got '$LAT_PODS'"
+[[ $COOLDOWN =~ ^[0-9]+$ ]] || die "COOLDOWN must be a whole number of seconds >= 0, got '$COOLDOWN'"
+if [ -n "$COOLDOWN_CMD" ] && [ "$COOLDOWN" -eq 0 ]; then
+  die "COOLDOWN_CMD requires COOLDOWN > 0 (timeout in seconds)"
+fi
 
 # Child runs (REPEATS, the steps of 12 / 17, the points of 19) keep the deployment: KEEP=0 removes it once, after
 # the last child; PREPARE=always prepares before the first child only.
@@ -533,6 +539,9 @@ if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && [[ $TEST =~ ^(0[1-9]|1[0-
   for i in $(seq 1 "$REPEATS"); do
     log "repeat $i of $REPEATS ($REPEAT_ID)"
     child_next
+    if [ "$i" -gt 1 ] && [[ $TEST =~ ^(01|03|05|06|07|09|10)$ ]]; then
+      CHILD_ARGS+=(PREV_PHASE_WROTE=1 "PREV_PHASE_NAME=repeat-$((i - 1))")
+    fi
     env "${CHILD_ARGS[@]}" REPEAT_IDX="$i" "$0" "$PROTO" "$TEST" || { rfail=$((rfail + 1)); warn "repeat $i failed"; }
   done
   children_cleanup "$TEST"
@@ -1000,7 +1009,7 @@ case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be prefer
            PODS_PER_NODE TOLERATE_ALL NODE_SELECTOR LAT_READ LAT_WRITE TPUT_LAT_FACTOR DATASET_SIZE IOPS_COVER_MIN \
            DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY \
            OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL \
-           WARMUP REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS; do
+           WARMUP COOLDOWN COOLDOWN_CMD REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS; do
     [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
   done
 } > "$RUN_DIR/params.env"
@@ -1272,16 +1281,80 @@ eb_warmup() {
   [ $rc = 0 ] && : > "$RUN_DIR/.warm-$name"   # summary.csv warmup_s: only phases that really had a warmup
   return $rc
 }
+# COOLDOWN: wait between a write phase (or prepare) and a following read phase so write caches / SCM tiers can drain.
+case "${PREV_PHASE_WROTE:-0}" in 0|1) LAST_PHASE_WROTE=${PREV_PHASE_WROTE:-0} ;; *) LAST_PHASE_WROTE=0 ;; esac
+LAST_PHASE_NAME=${PREV_PHASE_NAME:-previous-test}
+phase_args_has() {   # phase_args_has <read|write> <args...>
+  local kind=$1 a; shift
+  for a in "$@"; do
+    case "$kind:$a" in
+      write:-w|write:--write) return 0 ;;
+      read:-r|read:--read|read:--rwmixpct) return 0 ;;
+    esac
+  done
+  return 1
+}
+run_cooldown() {   # run_cooldown <next-phase-name>
+  local next=$1 prev=${LAST_PHASE_NAME:-write} elapsed=0 status=sleep
+  [ "$COOLDOWN" -gt 0 ] || return 0
+  if [ -z "$COOLDOWN_CMD" ]; then
+    log "cooldown: waiting ${COOLDOWN}s after '$prev' before '$next'"
+    sleep "$COOLDOWN"
+    elapsed=$COOLDOWN
+  else
+    log "cooldown: polling COOLDOWN_CMD after '$prev' before '$next' (timeout ${COOLDOWN}s)"
+    local t0 now rem poll=5
+    if [ "$COOLDOWN" -le 10 ]; then poll=1; fi
+    status=timeout
+    t0=$(date +%s)
+    while :; do
+      if PROTO="$PROTO" TEST="$TEST" PREV_PHASE="$prev" NEXT_PHASE="$next" \
+         PODS="$PODS" NAMESPACE="$NAMESPACE" REL="$REL" \
+         STORAGE_CLASS="${STORAGE_CLASS:-}" NFS_SERVER="${NFS_SERVER:-}" S3_ENDPOINT="${S3_ENDPOINT:-}" \
+         bash -c "$COOLDOWN_CMD" </dev/null >> "$RUN_DIR/console.log" 2>&1; then
+        now=$(date +%s); elapsed=$(( now - t0 ))
+        status=ready
+        log "cooldown: COOLDOWN_CMD exited 0 after ${elapsed}s (before '$next')"
+        break
+      fi
+      now=$(date +%s); elapsed=$(( now - t0 ))
+      if [ "$elapsed" -ge "$COOLDOWN" ]; then
+        warn "cooldown: COOLDOWN_CMD did not exit 0 within ${COOLDOWN}s (before '$next') - continuing"
+        break
+      fi
+      rem=$(( COOLDOWN - elapsed ))
+      if [ "$rem" -lt "$poll" ]; then poll=$rem; fi
+      sleep "$poll"
+    done
+  fi
+  echo "$elapsed" > "$RUN_DIR/.cool-$next"
+  printf '%s\t%s\t%s\t%s\n' "$prev" "$next" "$elapsed" "$status" >> "$RUN_DIR/.cooldowns"
+}
 eb() {
-  local name=$1 measured=$2 hv=$3 rc=0 hcnt
+  local name=$1 measured=$2 hv=$3 rc=0 hcnt is_rd=0 is_wr=0 cmd
+  shift 3
+  if phase_args_has read "$@"; then is_rd=1; fi
+  if phase_args_has write "$@"; then is_wr=1; fi
+  if [ "$is_rd" = 1 ] && [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ]; then
+    run_cooldown "$name"
+    LAST_PHASE_WROTE=0
+  fi
   hcnt=$(eb_hosts_count "$hv")
   if [ "$measured" = 1 ] && [ "$WARMUP" -gt 0 ] && [[ " $* " == *" --timelimit "* && " $* " == *" --infloop "* ]]; then
-    eb_warmup "$@" || return $?
+    eb_warmup "$name" "$measured" "$hv" "$@" || return $?
   fi
-  log "phase '$name': $(eb_show "$(eb_cmd "$@")")"
+  cmd=$(eb_cmd "$name" "$measured" "$hv" "$@")
+  log "phase '$name': $(eb_show "$cmd")"
   if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_begin elbencho; fi
-  ctl_run "$(eb_cmd "$@")" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
+  ctl_run "$cmd" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
   if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_end "$name"; fi
+  if [ "$rc" = 0 ]; then
+    if [ "$is_wr" = 1 ]; then
+      LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$name
+    elif [ "$is_rd" = 1 ]; then
+      LAST_PHASE_WROTE=0; LAST_PHASE_NAME=$name
+    fi
+  fi
   return $rc
 }
 
@@ -1311,6 +1384,10 @@ PAIR_RUN='both $(( $(date +%s) + DELAY )); st=$?; cat "$la" "$lb"; late && st=75
 eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd phase names)
   local na=$1 a=$2 nb=$3 b=$4 delay=$START_DELAY pre out setup what=connect try rc=0
   a=${a//\\\$S/\$S}; b=${b//\\\$S/\$S}   # let the remote shell expand the common start time
+  if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [[ " $a $b " == *" -r "* || " $a $b " == *" --read "* || " $a $b " == *" --rwmixpct "* ]]; then
+    run_cooldown "$na"
+    LAST_PHASE_WROTE=0
+  fi
   log "phase '$na': $(eb_show "$a")"
   log "phase '$nb': $(eb_show "$b")"
   pre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' \
@@ -1337,7 +1414,13 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     rc=0
     cpu_begin elbencho elbencho-2
     ctl_run "$pre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
-    [ "$rc" = 75 ] || { CPU_SKIP_S=$delay cpu_end "$na" "$nb"; return $rc; }
+    if [ "$rc" != 75 ]; then
+      CPU_SKIP_S=$delay cpu_end "$na" "$nb"
+      if [ "$rc" = 0 ] && [[ " $a $b " == *" -w "* || " $a $b " == *" --write "* ]]; then
+        LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$nb
+      fi
+      return $rc
+    fi
     [ "$try" = 3 ] && break
     delay=$(( 2 * delay + 10 ))
     warn "a run was not ready at the common start (its setup took longer) - both again with ${delay}s lead time"
@@ -1641,10 +1724,17 @@ lat_pcts() {
 }
 
 net_of() { [ -s "$1" ] && awk '{ printf "%s,%s", (($6=="" || $6=="-") ? "" : $6), (($8=="" || $8=="-") ? "" : $8) }' "$1" || printf ","; }   # <phase>.cpu -> "net_gbps_node,net_pct"
+cool_of() {
+  if [ -s "$1" ]; then
+    local v; v=$(tr -d '\r\n' < "$1")
+    if [[ $v =~ ^[0-9]+$ ]]; then printf '%s' "$v"; return 0; fi
+  fi
+  printf '0'
+}
 
 summarize() {
   local f out="$RUN_DIR/summary.txt"
-  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode,net_gbps_node,net_pct"
+  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode,net_gbps_node,net_pct,cooldown_s"
   if [ -f "$RESULTS_DIR/summary.csv" ] && [ "$(head -1 "$RESULTS_DIR/summary.csv")" != "$hdr" ]; then
     mv "$RESULTS_DIR/summary.csv" "$RESULTS_DIR/summary-old-$RUN_ID.csv"   # older column layout
   fi
@@ -1656,7 +1746,7 @@ summarize() {
       local ph pcts st
       ph=$(basename "$f" .csv); pcts=$(lat_pcts "${f%.csv}.txt"); st=$(steady "$ph")
       awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v meta1="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT" -v def_pods="$PODS" -v meta2="${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
-          -v tail="${REPEAT_ID:-},$([ -e "$RUN_DIR/.warm-$ph" ] && echo "$WARMUP" || echo 0),$WRITE_MODE,$(net_of "${f%.csv}.cpu")" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
+          -v tail="${REPEAT_ID:-},$([ -e "$RUN_DIR/.warm-$ph" ] && echo "$WARMUP" || echo 0),$WRITE_MODE,$(net_of "${f%.csv}.cpu"),$(cool_of "$RUN_DIR/.cool-$ph")" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
         BEGIN { n=split(pcts, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) pc[kv[1]]=kv[2]
                 split(st, s, " "); if (s[1]=="-") s[1]=""; if (s[2]=="-") s[2]=""; if (s[4]=="-") s[4]="" }
         NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
@@ -1692,6 +1782,9 @@ summarize() {
   un=$(for f in "$RUN_DIR"/*.live; do [ -e "$f" ] || continue; ph=$(basename "$f" .live); set -- $(steady "$ph"); if [ "$4" = unsteady ]; then echo "$ph (CoV $1%, drift $2%)"; fi; done)
   [ -z "$un" ] || { echo "UNSTEADY: the rate changed during: $(echo $un | sed 's/) /), /g'). The number is an average over a moving target:"
                     echo "          longer WARMUP / DURATION, or look at <phase>.live (one row per ${LIVE_INT} ms) for where it moved."; } | tee -a "$out"
+  if [ -s "$RUN_DIR/.cooldowns" ]; then
+    awk -F'\t' '{ printf "COOLDOWN  after %s before %s: %ss (%s)\n", $1, $2, $3, $4 }' "$RUN_DIR/.cooldowns" | tee -a "$out"
+  fi
   return 0
 }
 
