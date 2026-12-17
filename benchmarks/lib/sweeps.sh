@@ -31,6 +31,25 @@ matrix_row() {   # matrix_row key=value ... -> one CSV line in MATRIX_HDR order 
     n = split(hdr, h, ","); for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? "," : ""), val[h[i]]; printf "\n" }' "$@"
 }
 
+# Read a matrix .grid file written by run_matrix (KEY=%q lines). Parsed, never sourced: only the known keys are taken
+# and the values may hold only plain characters, so a changed or planted .grid file cannot run commands.
+load_matrix_grid() {
+  local f=$1 line k v ok='^[A-Za-z0-9 ._:,/\+-]*$'
+  local keys=" MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_PODS MATRIX_THREADS MATRIX_SIZES MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX "
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*($|#) ]] && continue
+    [[ $line =~ ^([A-Z_]+)=(.*)$ ]] || die "MATRIX_RESUME: bad line in $f: '$line'"
+    k=${BASH_REMATCH[1]}; v=${BASH_REMATCH[2]}
+    [[ $keys == *" $k "* ]] || die "MATRIX_RESUME: unknown key '$k' in $f"
+    if [ "$v" = "''" ]; then v=""; fi
+    [[ $v =~ $ok ]] || die "MATRIX_RESUME: unexpected characters in $k in $f"
+    v=${v//\\/}   # undo the %q escapes (backslash before a space etc.)
+    printf -v "$k" '%s' "$v"
+  done < "$f"
+  return 0
+}
+
 run_matrix() {
   : "${MATRIX_PODS:=1 4 16 64 256 1024}"
   : "${MATRIX_THREADS:=1 2 4 8 16 32}"
@@ -40,8 +59,7 @@ run_matrix() {
   if [ -n "${MATRIX_RESUME:-}" ]; then
     MATRIX_ID=$(basename "${MATRIX_RESUME%.csv}")
     [ -f "$RESULTS_DIR/$MATRIX_ID.csv" ] && [ -f "$RESULTS_DIR/$MATRIX_ID.grid" ] || die "MATRIX_RESUME: $RESULTS_DIR/$MATRIX_ID.csv / .grid not found"
-    # shellcheck disable=SC1090
-    source "$RESULTS_DIR/$MATRIX_ID.grid"   # the grid of the first run: the test numbers depend on it
+    load_matrix_grid "$RESULTS_DIR/$MATRIX_ID.grid"   # the grid of the first run: the test numbers depend on it
     if [ "$MATRIX_DELETE" = end ]; then
       log "resuming $MATRIX_ID (delete at end): completed PUT/GET and DELETE phases are skipped, the others run (again)"
     else

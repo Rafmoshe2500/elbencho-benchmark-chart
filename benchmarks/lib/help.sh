@@ -248,9 +248,10 @@ help_package() {   # help_package <basic|adv>
   echo "  <sweep id>  sweep-*, curve-*, rep-*, matrix-*, or compare-* ID under RESULTS_DIR"
   echo "  <date>      YYYYMMDD, YYYY-MM-DD, or YYYYMMDD-HHMMSS prefix under RESULTS_DIR"
   echo
-  echo "Parameters (also reads S3_SECRET_KEY, AWS_SECRET_ACCESS_KEY, PROM_TOKEN to scan for leaks):"
+  echo "Parameters (also reads S3_SECRET_KEY, AWS_SECRET_ACCESS_KEY, PROM_TOKEN to scan for leaks; for S3 runs the"
+  echo "  secret is read from the run's Kubernetes Secret with kubectl, and the bundle is refused if it is unknown):"
   echo "  NAME                   DEFAULT                      DESCRIPTION"
-  help_print_names "OUT RESULTS_DIR"
+  help_print_names "OUT RESULTS_DIR ALLOW_UNSCANNED"
   echo
   echo "Examples:"
   echo "  ./benchmarks/package.sh benchmarks/results/raw-block/02-read-iops/20261217-103418"

@@ -410,6 +410,11 @@ See "Preconditioning (`PRECOND`, SNIA SSS PTS)" below for the `precond.txt` form
 tar -xzf benchmarks/results/package-raw-block-02-read-iops-20261217-103418.tar.gz \
   && (cd package-raw-block-02-read-iops-20261217-103418 && sha256sum -c MANIFEST)
 ```
+For S3 runs the secret value to scan for is also read from the run's Kubernetes Secret
+(`kubectl get secret <REL>-s3-creds`, or `S3_SECRET_NAME`), and every file is checked for generic leaks too
+(`Authorization: Bearer|Basic ...` headers, `user:password@` URLs). If the S3 secret value cannot be found
+(no `S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY` and the Secret is not readable), the bundle is refused:
+pass `S3_SECRET_KEY=<secret>` (used only for the scan), or `ALLOW_UNSCANNED=1` to bundle with only the generic checks.
 
 ## The tests
 
@@ -524,7 +529,7 @@ per thread, the volume size). See "Datasets" below.
 |---|---|---|---|
 | `WARMUP` | 30 (S3 matrix 18: 0) | seconds of the same load before every timed measured phase, not measured | Gets the storage out of its idle state (empty write cache, cold read cache, idle CPUs, new S3 connections). 0 = off. Longer (120–300) for flash with large write caches |
 | `COOLDOWN` | 0 | seconds to wait between a write phase (or `prepare`/`precond`) and a following read/mixed phase (0 = off) | Lets write caches / NVRAM / SCM tiers flush asynchronously before reads start. Also applies across consecutive tests in `run-suite.sh` and `REPEATS` |
-| `COOLDOWN_CMD` | – | shell command polled on the operator host during `COOLDOWN` until it exits 0 or `COOLDOWN` times out (requires `COOLDOWN > 0`) | Gets `PROTO`, `TEST`, `PREV_PHASE`, `NEXT_PHASE`, `PODS`, `NAMESPACE`, `REL`, `STORAGE_CLASS`, `NFS_SERVER`, `S3_ENDPOINT`. Stops waiting early once the array reports idle/drained |
+| `COOLDOWN_CMD` | – | shell command polled on the operator host during `COOLDOWN` until it exits 0 or `COOLDOWN` times out (requires `COOLDOWN > 0`). Not saved in the results (it may hold credentials): `params.env` / `env.json` keep only `COOLDOWN_CMD_SHA256` | Gets `PROTO`, `TEST`, `PREV_PHASE`, `NEXT_PHASE`, `PODS`, `NAMESPACE`, `REL`, `STORAGE_CLASS`, `NFS_SERVER`, `S3_ENDPOINT`. Stops waiting early once the array reports idle/drained |
 | `SKEW_MAX_PCT` | 125 | `PODS > 1`: warn when fastest/slowest daemon IOPS (`--svcminmax`) exceeds this % (125 = 1.25×) | Catches straggler nodes, uneven placement, or noisy neighbours. Must be ≥ 100 |
 | `REPEATS` | 1 | the measured part runs N times (the dataset is prepared once) | Prints median / min / max and the spread (CoV) between the runs. 3 = enough to see whether one number can be trusted. Works for single tests and for every step of 12 / 17. The deployment stays between the runs (`KEEP=0` removes it once, after the last run); `PREPARE=always` prepares before the first run only |
 | `STEADY_COV` | 10 | % variation of the per-interval rate inside a phase above which it is `unsteady` | Lower = stricter. Also the limit for the spread between `REPEATS` |
@@ -1277,7 +1282,8 @@ elbencho $ELBENCHO_S3 --hosts "$ELBENCHO_HOSTS" --lat --latpercent --latpercent9
 `benchmarks/package.sh <run dir | sweep id | date>` copies the matching files (plus a filtered `summary.csv`),
 skips bulky job/tree files (`job-*`, `pgd-tree-*.txt`, `train-tree.txt`, `tree.txt`, temp dotfiles), scans every
 staged file for literal `S3_SECRET_KEY`, `AWS_SECRET_ACCESS_KEY`, `PROM_TOKEN` (from environment, args, or staged
-`*.env`/`*.grid`/`values.yaml`) and literal `--s3secret` flags, writes `MANIFEST` with `sha256sum`, and creates
+`*.env`/`*.grid`/`values.yaml`, and for S3 runs the run's Kubernetes Secret), literal `--s3secret` flags, `Authorization`
+headers and `user:password@` URLs (refuses S3 results whose secret is unknown unless `ALLOW_UNSCANNED=1`), writes `MANIFEST` with `sha256sum`, and creates
 `package-<label>.tar.gz` (or leaves a staging directory with a warning if `tar` is not installed). If a literal
 secret is found, it aborts without writing the archive or printing the secret value:
 

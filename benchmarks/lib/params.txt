@@ -65,7 +65,7 @@ WRITE_MODE|overwrite|dataset|Write tests (03 file, 01/03/09 S3): overwrite exist
 # measurement quality
 WARMUP|30 (test 18: 0)|measurement quality|Seconds of unmeasured load before each timed measured phase (0 = off)
 COOLDOWN|0|measurement quality|Seconds to wait between a write/prepare phase and a following read/mixed phase (0 = off)
-COOLDOWN_CMD|-|measurement quality|Host command polled until exit 0 or COOLDOWN timeout (requires COOLDOWN > 0)
+COOLDOWN_CMD|-|measurement quality|Host command polled until exit 0 or COOLDOWN timeout (requires COOLDOWN > 0); only its SHA-256 is saved (params.env / env.json)
 REPEATS|1|measurement quality|Run measured part N times (tests 01-11, 16, sweeps 12/17); report median/min/max/CoV
 STEADY_COV|10|measurement quality|Mark phase unsteady when per-interval rate CoV exceeds this % (also REPEATS spread)
 STEADY_DRIFT|10|measurement quality|Mark phase unsteady when last-vs-first third drift exceeds this %
@@ -198,6 +198,7 @@ RESULTS_DIR|benchmarks/results|output|Directory where run folders, summary.csv a
 LIVE|1|output|1 = print live progress lines during each phase; 0 = --nolive
 REPEAT_ID|rep-<ts>-<proto>-<test>|output|Shared identifier linking runs of one REPEATS series
 OUT|auto|output|package.sh: output archive path (.tar.gz) or staging dir (when tar is absent)
+ALLOW_UNSCANNED|0|output|package.sh: 1 = bundle S3 results even when the S3 secret value is unknown (Secret not readable); only the generic leak patterns are checked
 
 # suite/compare/cleanup
 TESTS|all (quick: sanity)|suite/compare/cleanup|run-suite.sh: numbers, wrapper names, globs (read-*), or aliases (all sanity iops bw throughput latency mixed)
