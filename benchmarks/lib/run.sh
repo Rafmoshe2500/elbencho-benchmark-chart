@@ -47,7 +47,7 @@ run_rows() {
       return (n%2) ? x[(n+1)/2] : (x[n/2]+x[n/2+1])/2 }
     function ms(v) { return (v=="") ? "-" : sprintf("%.2f", v/1000) }
     NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-    $(h[col])==val && $(h["phase"]) !~ /^(prepare|mkbucket)/ {
+    $(h[col])==val && $(h["phase"]) !~ /^(prepare|precond|mkbucket)/ {
       g=$(h["phase"]); mix=(g ~ /^mix-(read|write)$/); if (mix) g="mix"
       if (!(g in nr)) { order[++n]=g; nr[g]=0 }
       d=$(h["run_dir"]); if (!((g, d) in ri)) { ri[g, d]=++nr[g]; if (mix) thr[g]=0 }
@@ -144,6 +144,10 @@ command -v helm >/dev/null || die "helm not found"
 : "${IOPS_COVER_MIN:=20}"      # IOPS tests: warn when the random IO goes through the dataset faster than this (min)
 : "${DATASET_SIZE:=}"          # total dataset; default: nfs/xfs/raw-block 4t, S3 16g (IOPS, mixes) / 4t (throughput)
 : "${PREPARE:=auto}"           # dataset creation before read/mixed tests: auto | always | never
+: "${PRECOND:=fill}"           # raw-block / xfs preconditioning: none | fill | seq2x | steady (SNIA SSS PTS)
+: "${PRECOND_BS:=4k}"          # PRECOND=steady: random-write block size
+: "${PRECOND_ROUND_S:=60}"     # PRECOND=steady: seconds per random-write round
+: "${PRECOND_MAX_ROUNDS:=25}"  # PRECOND=steady: maximum number of rounds
 : "${KEEP:=1}"                 # 1 = keep the deployment for the next test (see cleanup.sh)
 : "${LIVE:=1}"                 # 1 = live progress lines during the run
 : "${LAT:=1}"                  # 1 = latency + percentiles (p99, p99.9, p99.99)
@@ -506,6 +510,18 @@ for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/nul
 if [ -n "$COOLDOWN_CMD" ] && [ "$COOLDOWN" -eq 0 ]; then
   die "COOLDOWN_CMD requires COOLDOWN > 0 (timeout in seconds)"
 fi
+case "$PRECOND" in none|fill|seq2x|steady) ;; *) die "PRECOND must be none, fill, seq2x or steady, got '$PRECOND'" ;; esac
+if [ "$PRECOND" != fill ] && [ "$PROTO" != raw-block ] && [ "$PROTO" != xfs ]; then
+  die "PRECOND=$PRECOND applies to raw-block and xfs only (not '$PROTO')"
+fi
+if ! [[ $PRECOND_BS =~ ^[0-9]+([.][0-9]+)?[kKmMgG]?[iI]?[bB]?$ ]] || [ "$(to_bytes "$PRECOND_BS")" -lt 512 ]; then
+  die "PRECOND_BS must be a block size >= 512 bytes (e.g. 4k), got '$PRECOND_BS'"
+fi
+[[ $PRECOND_ROUND_S =~ ^[1-9][0-9]*$ ]] || die "PRECOND_ROUND_S must be a positive integer (seconds), got '$PRECOND_ROUND_S'"
+[[ $PRECOND_MAX_ROUNDS =~ ^[1-9][0-9]*$ ]] || die "PRECOND_MAX_ROUNDS must be a positive integer, got '$PRECOND_MAX_ROUNDS'"
+if [ "$PRECOND" = steady ] && [ "$PRECOND_MAX_ROUNDS" -lt 5 ]; then
+  warn "PRECOND_MAX_ROUNDS=$PRECOND_MAX_ROUNDS is below 5; SNIA steady state needs a 5-round window and cannot be reached"
+fi
 
 # Child runs (REPEATS, the steps of 12 / 17, the points of 19) keep the deployment: KEEP=0 removes it once, after
 # the last child; PREPARE=always prepares before the first child only.
@@ -767,7 +783,7 @@ if [ "$TEST" = 19 ]; then
   # pct, target MiB/s, then the measured phase rows of that run: ops MiB/s avg p50 p99 p999, read half, steady, op
   curve_row() {
     awk -F, -v dir="$2" -v pct="$1" -v tgt="$3" 'NR==1{for(i=1;i<=NF;i++)h[$i]=i;next}
-      $(h["run_dir"])==dir && $(h["phase"]) !~ /^(prepare|mkbucket)/ {
+      $(h["run_dir"])==dir && $(h["phase"]) !~ /^(prepare|precond|mkbucket)/ {
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", pct, tgt, $(h["total_iops"]), $(h["mib_s"])+$(h["read_mib_s"]),
           $(h["lat_avg_us"]), $(h["p50_us"]), $(h["p99_us"]), $(h["p999_us"]), $(h["read_lat_avg_us"]), $(h["read_p99_us"]), $(h["steady"]), $(h["operation"]),
           $(h["read_p50_us"]), $(h["read_p999_us"]) }' "$RESULTS_DIR/summary.csv"
@@ -1009,7 +1025,7 @@ case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be prefer
            PODS_PER_NODE TOLERATE_ALL NODE_SELECTOR LAT_READ LAT_WRITE TPUT_LAT_FACTOR DATASET_SIZE IOPS_COVER_MIN \
            DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY \
            OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL \
-           WARMUP COOLDOWN COOLDOWN_CMD REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS; do
+           WARMUP COOLDOWN COOLDOWN_CMD PRECOND PRECOND_BS PRECOND_ROUND_S PRECOND_MAX_ROUNDS REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS; do
     [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
   done
 } > "$RUN_DIR/params.env"
@@ -1687,6 +1703,144 @@ need_prepare_pods() { # kind signature-without-pods: the marker is "<signature>,
   return 0
 }
 
+# ---------------------------------------------------------- preconditioning ---
+precond_marker_ok() {   # returns 0 if recorded dataset-precond satisfies requested PRECOND
+  local cur; cur=$(ds_get dataset-precond | tr -d '\r')
+  case "$PRECOND" in
+    none)   return 0 ;;
+    fill)   case "$cur" in ""|fill|seq2x|steady|steady,*|steady-unreached|steady-unreached,*) return 0 ;; esac ;;
+    seq2x)  case "$cur" in seq2x) return 0 ;; esac ;;
+    steady) case "$cur" in "steady,bs=$PRECOND_BS") return 0 ;; esac ;;
+  esac
+  return 1
+}
+
+# SNIA SSS PTS steady-state check over the last 5 rounds (space-separated IOPS):
+#   every round within +/-20% of the window mean, AND |least-squares regression excursion across window| <= 10% of mean.
+# Output: "mean5 max_dev_pct slope_pct need5|no|steady"
+snia_steady_check() {
+  awk -v vals="$1" '
+    BEGIN {
+      n = split(vals, a, " ")
+      if (n < 5) { print "- - - need5"; exit }
+      sum = 0
+      for (i = 1; i <= 5; i++) { y[i] = a[n - 5 + i] + 0; sum += y[i] }
+      mean = sum / 5
+      if (mean <= 0) { printf "%.1f - - no\n", mean; exit }
+      md = 0; sxy = 0; sxx = 0   # x = 1..5, xbar = 3
+      for (i = 1; i <= 5; i++) {
+        d = y[i] - mean; if (d < 0) d = -d
+        if (d > md) md = d
+        dx = i - 3; sxy += dx * (y[i] - mean); sxx += dx * dx
+      }
+      span = (sxy / sxx) * 4; if (span < 0) span = -span
+      md_pct = 100 * md / mean
+      sl_pct = 100 * span / mean
+      st = (md_pct <= 20 && sl_pct <= 10) ? "steady" : "no"
+      printf "%.1f %.1f %.1f %s\n", mean, md_pct, sl_pct, st
+    }'
+}
+
+precond_csv_stats() {   # precond_csv_stats <remote-csv> -> "iops mibs elapsed_s"
+  local csv=$1
+  { ctl "cat $csv" </dev/null 2>/dev/null | tr -d '\r' | awk -F, '
+    NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next }
+    function g(k,  kk) { kk = k; if (fb && kk ~ /\[first\]$/) sub(/\[first\]$/, "[last]", kk); return (kk in h) ? $(h[kk]) : "" }
+    /^[0-9]/ {
+      fb = ($(h["time ms [first]"]) + 0 == 0)
+      io = g("IOPS [first]"); if (io == "") io = 0
+      mb = g("MiB/s [first]"); if (mb == "") mb = 0
+      ms = $(h["time ms [last]"]); if (ms == "") ms = 0
+      printf "%.0f %.1f %.1f\n", io + 0, mb + 0, ms / 1000
+      exit
+    }'; } || true
+}
+
+# run_precond <base_valid:0|1> <desc> -- <elbencho size/share/target args...>
+# Writes $RUN_DIR/precond.txt and sets PRECOND_STATE for the dataset marker.
+run_precond() {
+  local base_valid=$1 desc=$2 pfile="$RUN_DIR/precond.txt" tr_args=()
+  shift 2
+  if [ "${1:-}" = "--" ]; then shift; fi
+  if [ "$FAMILY" = file ]; then tr_args=(--trunctosize); fi
+  PRECOND_STATE=""
+  if [ "$PRECOND" = seq2x ]; then
+    {
+      echo "PRECOND: seq2x ($PROTO $TEST-$TNAME, $desc, 2 x sequential 128k writes)"
+      echo "started_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      printf '%-6s %10s %10s %10s\n' pass elapsed_s IOPS MiB/s
+    } > "$pfile"
+    local pass stats io mb el
+    for pass in 1 2; do
+      log "preconditioning (seq2x): pass $pass/2, sequential 128k write ($desc)"
+      eb "precond-seq$pass" 0 ELBENCHO_HOSTS -w ${tr_args[@]+"${tr_args[@]}"} -t "$PREP_THREADS" -b 128k --direct "$@"
+      stats=$(precond_csv_stats "$REMOTE_DIR/precond-seq$pass.csv")
+      read -r io mb el <<< "${stats:-0 0.0 0.0}"
+      if ! [[ ${io:-} =~ ^[0-9]+$ ]]; then io=0; fi
+      printf '%-6d %10s %10s %10s\n' "$pass" "${el:-0.0}" "$io" "${mb:-0.0}" >> "$pfile"
+      ctl "rm -f $REMOTE_DIR/precond-seq$pass.*" </dev/null || true
+    done
+    {
+      echo "verdict: complete (2x sequential 128k writes)"
+      echo "finished_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } >> "$pfile"
+    PRECOND_STATE="seq2x"
+    log "preconditioning (seq2x) complete (see $pfile)"
+    return 0
+  fi
+  if [ "$PRECOND" = steady ]; then
+    if [ "$base_valid" != 1 ]; then
+      log "preconditioning (steady): initial sequential fill before random-write rounds ($desc)"
+      eb prepare 0 ELBENCHO_HOSTS -w ${tr_args[@]+"${tr_args[@]}"} -t "$PREP_THREADS" -b 1m --direct "$@"
+    fi
+    local pt=${USER_THREADS:-16} pq=${USER_IODEPTH:-16}
+    if [ "${AIO_EMULATE:-0}" = 1 ]; then aio_emulate pt pq; fi
+    log "preconditioning (steady): up to $PRECOND_MAX_ROUNDS random-write rounds of ${PRECOND_ROUND_S}s (bs=$PRECOND_BS, threads=$pt, iodepth=$pq per pod)"
+    {
+      echo "PRECOND: steady ($PROTO $TEST-$TNAME, $desc, bs=$PRECOND_BS, round_s=$PRECOND_ROUND_S, max_rounds=$PRECOND_MAX_ROUNDS, threads=$pt, iodepth=$pq)"
+      echo "criteria: SNIA SSS PTS over last 5 rounds: max_dev% <= 20% of mean, slope% (|regression span across 5 rounds| / mean) <= 10%"
+      echo "started_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      printf '%-6s %10s %10s %10s %12s %9s %9s %s\n' round elapsed_s IOPS MiB/s mean5 "max_dev%" "slope%" status
+    } > "$pfile"
+    local r history="" reached=0 stats io mb el chk mean5="-" md="-" sl="-" st="-"
+    for r in $(seq 1 "$PRECOND_MAX_ROUNDS"); do
+      eb "precond-r$r" 0 ELBENCHO_HOSTS -w --rand -b "$PRECOND_BS" -t "$pt" --iodepth "$pq" --direct --timelimit "$PRECOND_ROUND_S" --infloop "$@"
+      stats=$(precond_csv_stats "$REMOTE_DIR/precond-r$r.csv")
+      read -r io mb el <<< "${stats:-0 0.0 0.0}"
+      if ! [[ ${io:-} =~ ^[0-9]+$ ]]; then
+        warn "precond round $r: non-integer IOPS '${io:-}' in CSV - treating as 0"
+        io=0
+      fi
+      ctl "rm -f $REMOTE_DIR/precond-r$r.*" </dev/null || true
+      history="${history:+$history }$io"
+      chk=$(snia_steady_check "$history")
+      read -r mean5 md sl st <<< "$chk"
+      printf '%-6d %10s %10d %10s %12s %9s %9s %s\n' "$r" "${el:-0.0}" "$io" "${mb:-0.0}" "$mean5" "$md" "$sl" "$st" >> "$pfile"
+      log "precond round $r/$PRECOND_MAX_ROUNDS: ${io} IOPS, ${mb:-0.0} MiB/s (mean5=$mean5, max_dev=${md}%, slope=${sl}%, status=$st)"
+      if [ "$st" = steady ]; then
+        reached=1
+        break
+      fi
+    done
+    if [ "$reached" = 1 ]; then
+      {
+        echo "verdict: steady state reached at round $r of $PRECOND_MAX_ROUNDS (mean5=$mean5 IOPS, max_dev=${md}%, slope=${sl}%)"
+        echo "finished_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      } >> "$pfile"
+      log "PRECOND=steady: reached SNIA steady state at round $r/$PRECOND_MAX_ROUNDS (mean5=$mean5 IOPS, max_dev=${md}%, slope=${sl}%)"
+      PRECOND_STATE="steady,bs=$PRECOND_BS"
+    else
+      {
+        echo "verdict: steady state NOT reached after $PRECOND_MAX_ROUNDS round(s) (last mean5=$mean5, max_dev=${md}%, slope=${sl}%)"
+        echo "finished_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      } >> "$pfile"
+      warn "PRECOND=steady: steady state NOT reached after $PRECOND_MAX_ROUNDS round(s) (see $pfile)"
+      PRECOND_STATE="steady-unreached,bs=$PRECOND_BS"
+    fi
+  fi
+  return 0
+}
+
 # ---------------------------------------------------------------- summary ---
 # steady <phase>: from the live time series (<phase>.live, one aggregate row per LIVE_INT): "cov drift samples state"
 #   cov   = standard deviation / mean of the per-interval rate (IOPS, or entries/s for metadata), in %
@@ -1771,6 +1925,7 @@ summarize() {
   local f2 pct=""
   for f2 in "$RUN_DIR"/*.txt; do
     [ -e "$f2" ] || continue
+    case "$(basename "$f2")" in summary.txt|precond.txt) continue ;; esac
     pct+=$(awk -v p="$(basename "$f2" .txt)" '/^[A-Z]/{op=$1} /lat % us/{sub(/^ +/,""); printf "%-14s %-8s %s\n", p, op, $0}' "$f2")$'\n'
   done
   [ -n "${pct//[$'\n']/}" ] && { echo "--- latency percentiles (us) ---"; printf '%s' "$pct" | grep -v '^$'; } | tee -a "$out"
@@ -1862,8 +2017,8 @@ aio_preflight() {
   [ "$FAMILY" != s3 ] || return 0
   case "$AIO" in native) return 0 ;; emulate) AIO_EMULATE=1 ;; auto) ;; *) die "AIO must be auto | emulate | native" ;; esac
   if [ "$AIO" = auto ]; then
-    # only when this run uses libaio: IODEPTH > 1 (test 15 has its own KV_IODEPTH)
-    [ "${IODEPTH:-1}" -gt 1 ] 2>/dev/null || [ "$TEST" = 15 ] || return 0
+    # only when this run uses libaio: IODEPTH > 1 (test 15 has its own KV_IODEPTH; PRECOND=steady uses random writes)
+    if [ "${IODEPTH:-1}" -le 1 ] 2>/dev/null && [ "$TEST" != 15 ] && [ "$PRECOND" != steady ]; then return 0; fi
     local script out rc
     if [ "$FAMILY" = block ]; then
       script='elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive /dev/elbencho 2>&1'

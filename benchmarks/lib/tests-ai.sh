@@ -273,7 +273,7 @@ post_summary() {
   for f in $(ls -tr "$RUN_DIR"/*.csv 2>/dev/null); do
     awk -F, -v ph="$(basename "$f" .csv)" -v pods="$PODS" -v req="${TRAIN_REQUIRED_MIBS:-}" -v msize="$(to_bytes "${MODEL_SIZE:-0}")" '
       NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
-      $0 !~ /^[0-9]/ || ph ~ /^(prepare|mkbucket)/ || $(h["operation"]) ~ /DIRS|BUCKETS/ { next }
+      $0 !~ /^[0-9]/ || ph ~ /^(prepare|precond|mkbucket)/ || $(h["operation"]) ~ /DIRS|BUCKETS/ { next }
       { t=$(h["time ms [last]"])/1000; mib=$(h["MiB [last]"]); rate=$(h["MiB/s [last]"]); ent=$(h["entries [last]"]); eps=$(h["entries/s [last]"]) }
       ph ~ /^train-e/ { au=""; if (req!="") { k=100*rate/pods/req; au=sprintf("  keep-up %.0f%% of %s MiB/s per pod %s", k, req, (k>=97?"(storage keeps up)":"(STORAGE IS THE BOTTLENECK)")) }
                         printf "%-10s epoch time %8.1f s   %10s samples/s   %8s MiB/s%s\n", ph, t, eps, rate, au }

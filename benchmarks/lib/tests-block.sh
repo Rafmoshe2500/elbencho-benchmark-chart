@@ -109,22 +109,43 @@ verify_dataset_block() {
 }
 
 prepare() {
-  # Fill the device once: reads from never-written (thin) blocks are unrealistically fast.
-  local sig="dev=${DEV_SIZE:-full}" do_prep=0 uids
-  if need_prepare_pods dataset "$sig"; then
+  # Fill/precondition the device: reads from never-written (thin) blocks are unrealistically fast.
+  if [ "$PRECOND" = none ]; then
+    log "PRECOND=none: skipping device preconditioning"
+    return 0
+  fi
+  local sig="dev=${DEV_SIZE:-full}" base_valid=0 do_prep=0 uids cur_pc desc
+  cur_pc=$(ds_get dataset-precond | tr -d '\r')
+  desc="${DEV_SIZE:-whole} device per $([ "$LAYOUT" = multi ] && echo daemon || echo 'shared target')"
+  if [ "$PREPARE" = always ]; then
     do_prep=1
   elif [ "$PREPARE" = never ]; then
     log "PREPARE=never: skipping device preconditioning ($sig)"
+    return 0
+  elif need_prepare_pods dataset "$sig"; then
+    do_prep=1
   elif ! verify_dataset_block; then
     warn "device validation failed ($DS_VERIFY_ERR) - preparing again"
     do_prep=1
   else
-    log "device already preconditioned and verified ($sig) - skipping (PREPARE=always to force)"
+    base_valid=1
+    if precond_marker_ok; then
+      log "device already preconditioned and verified ($sig, precond=${cur_pc:-fill}) - skipping (PREPARE=always to force)"
+    else
+      log "device prepared ($sig, precond=${cur_pc:-fill}) but PRECOND=$PRECOND requested - running preconditioning"
+      do_prep=1
+    fi
   fi
   if [ "$do_prep" = 1 ]; then
-    log "preconditioning: sequential write of the ${DEV_SIZE:-whole} device on every daemon"
-    eb prepare 0 ELBENCHO_HOSTS -w -t "$PREP_THREADS" -b 1m --direct ${SIZE[@]+"${SIZE[@]}"} $SHARE "$DEV"
+    if [ "$PRECOND" = fill ]; then
+      log "preconditioning: sequential write of the $desc"
+      eb prepare 0 ELBENCHO_HOSTS -w -t "$PREP_THREADS" -b 1m --direct ${SIZE[@]+"${SIZE[@]}"} $SHARE "$DEV"
+      PRECOND_STATE="fill"
+    else
+      run_precond "$base_valid" "$desc" -- ${SIZE[@]+"${SIZE[@]}"} $SHARE "$DEV"
+    fi
     ds_set dataset "$sig,pods=$([ "$LAYOUT" = multi ] && echo "$PODS" || echo 0)"
+    ds_set_extra dataset-precond "$PRECOND_STATE"
     uids=$(block_pvc_uids)
     if [ -n "$uids" ]; then
       ds_set_extra dataset-pvc-uids "$uids"
