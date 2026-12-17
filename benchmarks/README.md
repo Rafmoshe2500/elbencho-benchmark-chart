@@ -19,7 +19,8 @@ benchmarks/
 │   ├── profile.env                  protocol defaults (nconnect, StorageClass, endpoint, ...)
 │   └── 01-write-iops.sh ... 18-put-get-delete-matrix.sh   (tests that don't apply to a protocol are not there)
 ├── run-suite.sh                     run several tests in a row
-├── compare.sh                       the same tests on two or more storage systems, side by side
+├── compare.sh                       the same tests on two or more storage systems, side by side (optional ROUNDS)
+├── package.sh                       bundle a run, sweep, or date into a .tar.gz with SHA-256 MANIFEST (checks secrets)
 ├── deploy.sh                        only deploy the daemons, for elbencho runs by hand
 ├── cleanup.sh                       remove deployments / PVCs
 ├── lib/                             engine (run.sh) + test definitions per family
@@ -63,7 +64,8 @@ kubectl -n elbencho-bench create secret generic s3-creds \
 ./benchmarks/nfs/02-read-iops.sh              $N PODS=8 NCONNECT=16 RSIZE=65536
 ./benchmarks/s3/02-read-iops.sh               $S PODS=8 THREADS=64 OBJ_SIZE=64k
 ./benchmarks/xfs/08-single-target-read-iops.sh $B PODS=4      # all pods on ONE volume (same node for RWO)
-./benchmarks/raw-block/10-latency-qd1.sh      $B PODS=1                           # pure latency, QD1
+./benchmarks/raw-block/10-latency-qd1.sh      $B PODS=4                           # pure QD1 latency on 1 daemon (LAT_PODS=1 default)
+./benchmarks/raw-block/10-latency-qd1.sh      $B PODS=4 LAT_PODS=all              # 1 thread on every daemon (4 concurrent streams)
 ./benchmarks/nfs/11-metadata.sh               $N PODS=4 META_FILES=10000          # create / stat / delete
 ```
 
@@ -96,6 +98,8 @@ protocol (see "Latency targets"). One run per direction and kind:
 ./benchmarks/compare.sh nfs TARGETS="old=10.0.0.10 new=10.0.0.20" ARGS_old="NFS_PATH=/vol1" ARGS_new="NFS_PATH=/exports/bench"
 # two S3 systems
 ./benchmarks/compare.sh s3 TARGETS="minio=http://minio:9000 ceph=http://rgw:8080" S3_SECRET_NAME=s3-creds
+# interleaved A/B/A/B (3 rounds): median, CoV, and "not significant" when diff < combined CoV
+./benchmarks/compare.sh raw-block TARGETS="arrayA=sc-array-a arrayB=sc-array-b" ROUNDS=3
 ```
 See "Comparing storage systems" below.
 
@@ -251,6 +255,49 @@ DETACH=1 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01   # default: sur
 ./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=01 PODS=auto SWEEP_PODS=auto SWEEP_PODS_PER_NODE="1 2 4"
 ```
 
+### 17. Preconditioning flash / block storage (`PRECOND`, raw-block and XFS)
+```bash
+./benchmarks/raw-block/01-write-iops.sh $B PRECOND=seq2x                    # 2x sequential 128k writes before testing
+./benchmarks/raw-block/01-write-iops.sh $B PRECOND=steady                   # 4k random-write rounds until SNIA SSS PTS steady state
+./benchmarks/raw-block/01-write-iops.sh $B PRECOND=steady PRECOND_BS=8k PRECOND_ROUND_S=120 PRECOND_MAX_ROUNDS=30
+./benchmarks/xfs/01-write-iops.sh       $B PRECOND=seq2x                    # also works on XFS
+./benchmarks/raw-block/02-read-iops.sh  $B PRECOND=none                     # skip preconditioning completely
+```
+See "Preconditioning (`PRECOND`, SNIA SSS PTS)" below for the `precond.txt` format and criteria.
+
+### 18. Cooldown between writes and reads (`COOLDOWN`, `COOLDOWN_CMD`)
+```bash
+# wait 120 s after prepare (or a preceding write phase) before starting a read phase
+./benchmarks/raw-block/02-read-iops.sh $B PREPARE=always COOLDOWN=120
+
+# wait across sequential tests in a suite (01 writes -> cooldown -> 02 reads)
+./benchmarks/run-suite.sh raw-block $B TESTS="01 02" PODS=4 COOLDOWN=120
+
+# poll a vendor CLI on the operator host until write cache is flushed (or 600 s timeout)
+./benchmarks/raw-block/02-read-iops.sh $B PREPARE=always COOLDOWN=600 \
+  COOLDOWN_CMD='test "$(array-cli cache-dirty-pct)" -lt 2'
+```
+
+### 19. Pure single-stream latency on a multi-pod deployment (`LAT_PODS`)
+```bash
+# keeps the 8-pod deployment up, but runs test 10 on only the first daemon (1 stream, QD1)
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=8
+./benchmarks/nfs/10-latency-qd1.sh       $N PODS=auto         # default LAT_PODS=1
+./benchmarks/s3/10-latency-qd1.sh        $S PODS=8 LAT_PODS=all   # old behaviour: 1 stream per daemon
+# -> [bench] test 10 (latency): using the first 1 of 8 daemon(s) (LAT_PODS=1; set LAT_PODS=all for all daemons)
+```
+
+### 20. Packaging results for sharing (`package.sh`)
+```bash
+./benchmarks/package.sh benchmarks/results/raw-block/02-read-iops/20261217-103418   # one run
+./benchmarks/package.sh sweep-20261217-030428                                       # sweep + all its runs
+./benchmarks/package.sh compare-20261217-103832                                     # comparison + all rounds
+./benchmarks/package.sh 2026-12-17 OUT=/tmp/bench-20261217.tar.gz                   # whole day
+# verify after extracting:
+tar -xzf benchmarks/results/package-raw-block-02-read-iops-20261217-103418.tar.gz \
+  && (cd package-raw-block-02-read-iops-20261217-103418 && sha256sum -c MANIFEST)
+```
+
 ## The tests
 
 | # | Test | NFS / XFS (files) | Raw block | S3 |
@@ -264,7 +311,7 @@ DETACH=1 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01   # default: sur
 | 07 | 70/30 mix, 256k–1m | `-b 256k:1,512k:1,1m:1` | same | objects of 256k/512k/1m |
 | 08 | Max read IOPS on ONE target | all pods on one PVC / one export dir | all pods on one device (same node) | all pods on one bucket |
 | 09 | Max write IOPS on ONE target | same as 08, write | same | same |
-| 10 | Latency at QD1 *(extra)* | 1 thread, iodepth 1, 4k random read + write, p99/p99.9/p99.99 | same | 1 thread PUT + GET |
+| 10 | Latency at QD1 *(extra)* | 1 thread, iodepth 1 on the first `LAT_PODS` (default 1) daemon(s), 4k random read + write, p99/p99.9/p99.99 | same | 1 thread PUT + GET on the first `LAT_PODS` (default 1) daemon(s) |
 | 11 | Metadata *(extra)* | create / stat / delete of many empty files | n/a | PUT / LIST / HEAD / DELETE |
 | 12 | Sweep *(extra)* | runs another test once per step of `SWEEP_PODS` / `SWEEP_THREADS` / `SWEEP_IODEPTH` / `SWEEP_NCONNECT` / `SWEEP_DATASET_SIZE` and prints a table (see "Sweeps") | same | same |
 | 14 | AI training | NFS: MLPerf-style epochs over a sample dataset + checkpoint + restore (see below) | n/a | same on S3 |
@@ -330,7 +377,11 @@ per thread, the volume size). See "Datasets" below.
 | `BS_MIX` | per test 05/06/07 | S3 mixes: object sizes; files/block: IO sizes | S3 mixes: number of objects = `DATASET_SIZE / average size` |
 | `IOPS_COVER_MIN` | 20 | minutes the random IO of an IOPS test should need to go once through the dataset | After every IOPS test the runner prints the real time at the measured rate and warns below this, with the `DATASET_SIZE` needed |
 | `PVC_SIZE` | sized for the dataset | volume per daemon (xfs, raw block) | Existing volumes that are large enough are reused; smaller ones (or another StorageClass) are deleted and created again, and the dataset is prepared again |
-| `PREPARE` | auto | `auto`, `always`, `never` | `auto` writes the dataset once (again only when its size changes or more pods need it) |
+| `PREPARE` | auto | `auto`, `always`, `never` | `auto` checks the StatefulSet marker and then verifies the dataset cheaply (first/last file size, PVC UIDs + `blockdev --getsize64`, or first/last S3 object `--stat`), warning and re-preparing on mismatch. `never` skips both prepare and validation |
+| `PRECOND` | fill | raw-block and XFS only: `none`, `fill`, `seq2x`, `steady` | `fill` = single 1m sequential write (default); `none` = skip; `seq2x` = 2× sequential 128k writes; `steady` = random-write rounds until SNIA SSS PTS steady state. Recorded in `elbencho-bench/dataset-precond`; `fill` preserves an existing `seq2x`/`steady` state |
+| `PRECOND_BS` | 4k | `PRECOND=steady`: random-write block size (≥ 512 bytes) | Match the random-write test block size (e.g. `4k` or `8k`). Recorded in the marker |
+| `PRECOND_ROUND_S` | 60 | `PRECOND=steady`: length of each random-write round in seconds | Longer rounds smooth out short bursts (SNIA PTS commonly uses 60 s or 1–5 min) |
+| `PRECOND_MAX_ROUNDS` | 25 | `PRECOND=steady`: maximum number of rounds before giving up | Steady state needs a 5-round window; if not reached, the run warns and marks `steady-unreached` |
 | `STORAGE_CACHE` | – | cache of the storage system, e.g. `512g` | Warns when the dataset is smaller than 2 × the cache |
 | `BLOCKVARPCT` | – (100) | random share of every written block | 100 = incompressible (worst case), 50 ≈ 2:1 compressible, 0 = dedupable. Lower values make arrays with data reduction look faster |
 
@@ -338,6 +389,9 @@ per thread, the volume size). See "Datasets" below.
 | Key | Default | What it is | What changing it does |
 |---|---|---|---|
 | `WARMUP` | 30 (S3 matrix 18: 0) | seconds of the same load before every timed measured phase, not measured | Gets the storage out of its idle state (empty write cache, cold read cache, idle CPUs, new S3 connections). 0 = off. Longer (120–300) for flash with large write caches |
+| `COOLDOWN` | 0 | seconds to wait between a write phase (or `prepare`/`precond`) and a following read/mixed phase (0 = off) | Lets write caches / NVRAM / SCM tiers flush asynchronously before reads start. Also applies across consecutive tests in `run-suite.sh` and `REPEATS` |
+| `COOLDOWN_CMD` | – | shell command polled on the operator host during `COOLDOWN` until it exits 0 or `COOLDOWN` times out (requires `COOLDOWN > 0`) | Gets `PROTO`, `TEST`, `PREV_PHASE`, `NEXT_PHASE`, `PODS`, `NAMESPACE`, `REL`, `STORAGE_CLASS`, `NFS_SERVER`, `S3_ENDPOINT`. Stops waiting early once the array reports idle/drained |
+| `SKEW_MAX_PCT` | 125 | `PODS > 1`: warn when fastest/slowest daemon IOPS (`--svcminmax`) exceeds this % (125 = 1.25×) | Catches straggler nodes, uneven placement, or noisy neighbours. Must be ≥ 100 |
 | `REPEATS` | 1 | the measured part runs N times (the dataset is prepared once) | Prints median / min / max and the spread (CoV) between the runs. 3 = enough to see whether one number can be trusted. Works for single tests and for every step of 12 / 17. The deployment stays between the runs (`KEEP=0` removes it once, after the last run); `PREPARE=always` prepares before the first run only |
 | `STEADY_COV` | 10 | % variation of the per-interval rate inside a phase above which it is `unsteady` | Lower = stricter. Also the limit for the spread between `REPEATS` |
 | `STEADY_DRIFT` | 10 | % change between the first and the last third of a phase above which it is `unsteady` | Catches a rate that keeps falling (write cache filling up, garbage collection starting) or rising (cache warming up) |
@@ -397,6 +451,7 @@ per thread, the volume size). See "Datasets" below.
 These work well as they are; change them only for the reason in the last column.
 | Key | Default | What it is | When to change it |
 |---|---|---|---|
+| `LAT_PODS` | 1 | test 10: run on the first N daemons only (`all` = every daemon) | Keeps `PODS=auto` deployments untouched while measuring true single-stream QD1 latency (instead of N concurrent streams). Set `LAT_PODS=all` for the old behaviour |
 | `LAT_THREADS` / `LAT_IODEPTH` | 1 / 1 | load of test 10 | Only to see latency at a little more load; above 1 it is no longer single-request latency |
 | `MIN_GAIN` | 3 | % a step of test 17 must gain over the best so far | Higher = "saturated" sooner, fewer steps |
 | `FIND_STOP` | 1 (test 17), 0 (12) | stop a ladder at over-target / client-limited / 2 flat steps | 0 in test 17 = run the whole ladder anyway |
@@ -479,6 +534,23 @@ on S3 with `OBJ_SIZE=4k THREADS=32` = 8.4 million objects per thread... so S3 IO
 - **IOPS tests** print how long the random IO needed to go once through the dataset at the measured rate, and warn
   when that is below `IOPS_COVER_MIN` (20 min), with the `DATASET_SIZE` needed. Example: 500,000 IOPS of 4k for
   20 minutes = 2.3 TiB.
+- **Validation before skipping `prepare`.** With `PREPARE=auto`, matching the StatefulSet annotation
+  (`elbencho-bench/*`) is only the fast path. Before skipping `prepare`, the runner runs a cheap, bounded check:
+  - **file (NFS / XFS):** `kubectl exec` `stat -c %s` of the first and last file (`/data/f1` and `/data/fN`) against
+    the expected byte size (`prepare` uses `--trunctosize` so shrinking `DATASET_SIZE` resets file sizes cleanly).
+    With `LAYOUT=multi` and more than 32 pods, 32 evenly spaced pods (always including `0` and `PODS-1`) are sampled.
+  - **raw block:** records each active PVC's UID in `elbencho-bench/dataset-pvc-uids` on prepare, re-checks every
+    active pod's PVC UID on reuse (scaling down in sweeps matches the subset), and verifies `blockdev --getsize64
+    /dev/elbencho` ≥ `DEV_SIZE` when `blockdev` is present in the image (sampled up to 32 pods).
+  - **S3:** runs a tiny `elbencho --stat` probe (via the controller, 30 s timeout) on the first and last object
+    under the prefix (separate calls so multi-bucket layouts work; covers IOPS, throughput, range, latency, mix, and
+    AI prefixes).
+  On any mismatch, the runner logs a warning with the exact reason and re-prepares automatically:
+  ```
+  [bench] WARNING: dataset validation failed (eb-nfs-elbencho-0: /data/f1 is 33554432 bytes, expected 16777216) - preparing again
+  [bench] WARNING: device validation failed (pod 0 PVC UID changed (0000... -> 5070...)) - preparing again
+  [bench] WARNING: S3 dataset 'iops-multi' validation failed (missing or unreadable object 'ebval-2/iops/r3/d0/r3-f9') - preparing again
+  ```
 
 ## Comparing storage systems
 
@@ -503,6 +575,22 @@ max:01   arrayB            498000      1945        -        -     1.65     8.90 
 | `COMPARE_VAR` | `STORAGE_CLASS` (raw-block, xfs), `NFS_SERVER` (nfs), `S3_ENDPOINT` (s3) | the setting that differs between the systems |
 | `ARGS_<label>` | – | extra settings for one system only, e.g. `ARGS_b="NFS_PATH=/vol2"` |
 | `ITEMS` | `max:01 max:02 max:03 max:04` | `max:NN` = test 17 on test NN (best within the target); `NN` = one fixed run of test NN |
+| `ROUNDS` | 1 | interleaved rounds: `1` = A then B (existing behaviour); `N > 1` = A, B, A, B, ... with median, CoV, and significance note |
+
+With **`ROUNDS > 1`**, `compare.sh` alternates systems on every round so slow drift or noisy-neighbour shifts hit
+both systems equally instead of biasing whichever ran second. `PREPARE=always` is downgraded to `PREPARE=auto` after
+round 1 so datasets are reused across rounds. For each test and system it reports the median and sample CoV (`cov%`)
+of the deciding metric (`ops/s` for IOPS tests, `MiB/s` for 03/04), and marks a difference as **`not significant`**
+whenever `|diff%| < sqrt(cov_A^2 + cov_B^2)`:
+
+```
+COMPARISON (s3, BUCKET_PREFIX, 2 interleaved rounds): median across rounds per test (latencies in ms)
+test     system        runs  ops/s(med) MiB/s(med)   cov%   rd_avg   rd_p99   wr_avg   wr_p99 verdict        vs a
+02       a              2/2         908          3   15.9     2.19     3.85        -        - ok             -
+02       b              2/2         903          3    7.7     2.17     4.10        -        - ok             -0.6% (not significant, comb CoV 17.6%)
+(ops/s decides for IOPS tests, MiB/s for 03/04; cov% = sample std dev / mean of the deciding metric across rounds;
+ combined CoV = sqrt(cov_A^2 + cov_B^2); difference smaller than combined CoV is marked 'not significant')
+```
 
 - Every system gets its own deployment (`cmp-<label>-...`) and its own dataset on its own volumes. Before a
   system runs, the pods of the others are scaled to 0, so they do not take CPU or network from it.
@@ -810,6 +898,15 @@ Each run writes `results/<protocol>/<NN-test>/<timestamp>/`:
 - `*.csv` / `*.txt`: elbencho result files for each phase (`prepare`, measured phases)
 - `console.log`: full output
 - `params.env` + `values.yaml`: exactly what was run, so you can repeat it
+- `env.json`: machine-readable provenance written with `printf`/`awk` (no `jq`/`python`): UTC timestamp, git SHA
+  (or `"unknown"`), protocol/test, all `params.env` keys, `kubectl` client/server version, `elbencho --version`,
+  container image, StorageClass, PVCs + PV reclaim policy/capacity, daemon node info (name, kernel, OS image, CPU
+  and memory capacity), `/proc/mounts` for `/data` on file protocols (sampled up to 16 pods, with parsed `vers`,
+  `nconnect`, `rsize`, `wsize`, `proto`, `addr`), and per-node clock skew (`pod date +%s` minus local midpoint)
+- `commands.sh`: executable log of every `elbencho` command shown (`eb_show` output), ready to paste into the
+  controller pod; S3 credentials stay as `$ELBENCHO_S3` and any `--s3secret` flag or literal
+  `S3_SECRET_KEY`/`AWS_SECRET_ACCESS_KEY`/`PROM_TOKEN` is masked as `<REDACTED>`
+- `precond.txt`: written by `PRECOND=seq2x` and `PRECOND=steady` with every pass/round and the SNIA verdict
 
 - `<phase>.live`: time series of every measured phase, one row per `LIVE_INT` ms (rate, latency, CPU of all
   daemons together). This is where you see a write cache filling up or garbage collection starting
@@ -828,6 +925,8 @@ It includes `nconnect`, iodepth, the elapsed time of the slowest pod, the CPU us
 | `repeat_id` | the runs of one `REPEATS` series share it |
 | `warmup_s`, `write_mode` | how the phase was run (`warmup_s` = 0 when the phase had no warmup) |
 | `net_gbps_node`, `net_pct` | the busiest load generator node in Gbit/s, and in % of `NET_GBPS` (empty without it) |
+| `cooldown_s` | actual seconds waited in `COOLDOWN` immediately before this phase (`0` when no cooldown ran) |
+| `svc_iops_min`, `svc_iops_max`, `svc_skew_pct` | slowest and fastest daemon IOPS from `--svcminmax` (`PODS > 1` IO phases), and `100 × max / min` (empty when absent, e.g. 1 daemon or metadata, or when `min = 0`) |
 
 The percentiles are elbencho's histogram buckets (`99%<=5120` = at most 5120 µs), so they are upper bounds with
 a few % resolution, not exact values.
@@ -891,6 +990,112 @@ go on) because of one noisy run.
 
 Rules of thumb: a quick look `WARMUP=0 DURATION=60`; a normal result the defaults (30 s + 5 min); a result to
 publish or to decide on `REPEATS=3`, `DURATION` ≥ 600, and no `UNSTEADY` line.
+
+**4. Preconditioning (`PRECOND`, SNIA SSS PTS — raw-block and XFS).** A brand-new or freshly sequentially-filled
+SSD or all-flash array is in a *fresh-out-of-box* state: free erase blocks and SLC write caches are empty, so
+random writes run several times faster than they can sustain once garbage collection begins.
+
+| `PRECOND` | What it does |
+|---|---|
+| `none` | Skip preconditioning (on XFS, existing dataset files are required) |
+| `fill` *(default)* | One sequential 1 MiB write (`prepare`) across the dataset |
+| `seq2x` | Two full sequential 128 KiB passes across the dataset range (`DEV_SIZE` on raw-block — match `DATASET_SIZE` to total `PVC_SIZE` to cover the entire device) |
+| `steady` | Initial sequential fill (only if the dataset is not yet valid), then up to `PRECOND_MAX_ROUNDS` (25) random-write rounds of `PRECOND_ROUND_S` (60 s) at `PRECOND_BS` (4k) until SNIA SSS PTS steady state over the last 5 rounds |
+
+**SNIA SSS PTS steady-state criteria** (computed in `awk` over the last 5 rounds' IOPS):
+1. Every round in the 5-round window is within **±20 %** of the 5-round mean (`max_dev% <= 20`).
+2. The least-squares linear-regression excursion across the 5-round window is **≤ 10 %** of the mean
+   (`|slope × 4| / mean × 100 <= 10`).
+
+Every round and the verdict are written to `$RUN_DIR/precond.txt` (temporary per-round CSVs are removed so
+`summary.csv` stays clean), and the state is stored in `elbencho-bench/dataset-precond` (`fill`, `seq2x`,
+`steady,bs=<bs>`, or `steady-unreached,bs=<bs>`). A later default `PRECOND=fill` run keeps an existing
+`seq2x` or `steady` dataset intact instead of re-filling it. If steady state is not reached, the runner warns and
+continues:
+
+```
+PRECOND: steady (raw-block 01-write-iops, 32m device per daemon, bs=4k, round_s=1, max_rounds=6, threads=1, iodepth=1)
+criteria: SNIA SSS PTS over last 5 rounds: max_dev% <= 20% of mean, slope% (|regression span across 5 rounds| / mean) <= 10%
+round   elapsed_s       IOPS      MiB/s        mean5  max_dev%    slope% status
+1             2.0      34618      135.0            -         -         - need5
+2             2.0      23673       92.0            -         -         - need5
+3             2.0      35163      137.0            -         -         - need5
+4             2.0      26042      101.0            -         -         - need5
+5             2.0      32077      125.0      30314.6      21.9       3.6 no
+6             2.0      18223       71.0      27035.6      32.6      20.7 no
+verdict: steady state NOT reached after 6 round(s) (last mean5=27035.6, max_dev=32.6%, slope=20.7%)
+```
+
+**5. Cooldown (`COOLDOWN`, `COOLDOWN_CMD`).** Storage arrays absorb writes in volatile/battery-backed caches
+(DRAM, NVRAM) or fast SCM/SLC tiers and destage them asynchronously to backing flash or disk. Reading immediately
+after `prepare` or a write phase can therefore be served straight from the fast tier (inflating read throughput
+and hiding latency) or contend with background destaging. Setting `COOLDOWN=<seconds>` pauses between any write
+phase (or `prepare`/`precond`) and the following read or mixed phase — inside a single run (e.g. `prepare` →
+`read-iops`, S3 `lat-put` → `lat-get`, `ckpt` → `restore`), between `REPEATS`, and across consecutive tests in
+`run-suite.sh`. Add `COOLDOWN_CMD` to poll a readiness check on the operator host (exits `0` when drained) instead
+of sleeping the full timeout:
+
+```
+[bench] cooldown: polling COOLDOWN_CMD after 'prepare' before 'read-iops' (timeout 60s)
+[bench] cooldown: COOLDOWN_CMD exited 0 after 12s (before 'read-iops')
+COOLDOWN  after prepare before read-iops: 12s (ready)
+```
+
+**6. Daemon skew (`SKEW_MAX_PCT`).** When more than one daemon runs a measured IO phase, the runner passes
+`--svcminmax` and parses `Svc IOPS` from `<phase>.txt` into `svc_iops_min`, `svc_iops_max`, and `svc_skew_pct`
+(and the `SKEW%` column in `summary.txt`). If `max / min × 100 > SKEW_MAX_PCT` (default `125`, i.e. 1.25×), or if
+one daemon reports `0` IOPS while another is active, the runner warns and names the slowest and fastest pods:
+
+```
+SKEW:     daemon skew in read-iops (READ): min=15838 (eb-blk-elbencho-1) max=15880 (eb-blk-elbencho-0) IOPS, max/min=100.3% (limit SKEW_MAX_PCT=100%) (check slow nodes, uneven placement, or noisy neighbours)
+```
+
+Phases without `Svc IOPS` (single daemon, test 10 with `LAT_PODS=1`, or metadata) leave the columns empty (`-`).
+
+**7. Provenance and packaging (`env.json`, `commands.sh`, `package.sh`).** Every run writes `env.json` and
+`commands.sh` automatically. Sample `env.json` excerpt (NFS):
+
+```json
+{
+  "timestamp": "2026-12-17T08:36:41Z",
+  "git_sha": "6d89bac6c404907db7ec4cda9e5d9457bb79d164",
+  "protocol": "nfs",
+  "test": "11",
+  "kubectl_version": "v1.34.1",
+  "server_version": "v1.32.2",
+  "elbencho_version": "3.3-3",
+  "image": "rafmoshe2500/elbencho:3.3-3",
+  "mounts": [
+    {"pod": "eb-nfs-elbencho-0", "node": "eb-worker2", "fstype": "nfs4", "vers": "4.1", "nconnect": "8", "rsize": "1048576", "wsize": "1048576", "proto": "tcp", "addr": "10.96.214.235"}
+  ],
+  "clock_skew_s": [
+    {"node": "eb-worker2", "pod": "eb-nfs-elbencho-0", "skew_s": 0}
+  ]
+}
+```
+
+Sample `commands.sh` excerpt (S3, credentials kept as `$ELBENCHO_S3`):
+
+```bash
+#!/usr/bin/env bash
+# elbencho commands shown for s3 02-read-iops (20261217-103753)
+# phase: read-iops (2026-12-17T08:38:11Z)
+elbencho $ELBENCHO_S3 --hosts "$ELBENCHO_HOSTS" --lat --latpercent --latpercent9s 2 -r --s3fastget -t 2 --iodepth 1 -n 1 -N 10 -s 4k -b 4k --s3objprefix iops/ --timelimit 1 --infloop ebval-\[1-2\]
+```
+
+`benchmarks/package.sh <run dir | sweep id | date>` copies the matching files (plus a filtered `summary.csv`),
+skips bulky job/tree files (`job-*`, `pgd-tree-*.txt`, `train-tree.txt`, `tree.txt`, temp dotfiles), scans every
+staged file for literal `S3_SECRET_KEY`, `AWS_SECRET_ACCESS_KEY`, `PROM_TOKEN` (from environment, args, or staged
+`*.env`/`*.grid`/`values.yaml`) and literal `--s3secret` flags, writes `MANIFEST` with `sha256sum`, and creates
+`package-<label>.tar.gz` (or leaves a staging directory with a warning if `tar` is not installed). If a literal
+secret is found, it aborts without writing the archive or printing the secret value:
+
+```
+[package] created /c/Users/.../results/package-compare-20261217-103832.tar.gz (16K, 63 file(s) + MANIFEST)
+# or, when a literal secret is detected:
+[package] SECRET LEAK: s3/02-read-iops/20261217-222222/console.log contains literal S3_SECRET_KEY
+[package] ERROR: refusing to bundle: 1 secret leak(s) detected (secret values are not printed)
+```
 
 ### New data vs. overwrite (`WRITE_MODE`)
 
@@ -1002,8 +1207,10 @@ With `PODS=auto` the daemons run on every node (control plane and infra nodes to
 `NODE_SELECTOR` or `TOLERATE_ALL=0`.
 
 ## Caveats
-- **Stale dataset markers.** Datasets are prepared once and marked on the StatefulSet. If the data was deleted outside
-  the suite (bucket emptied, export wiped), reads fail. Run once with `PREPARE=always`.
+- **Dataset validation and stale markers.** With `PREPARE=auto`, the suite verifies markers before skipping
+  `prepare` (first/last file size on file, PVC UIDs and `blockdev --getsize64` on block, first/last object
+  `--stat` on S3). It is intentionally cheap, so if only middle files/objects were deleted or overwritten in place
+  without changing size, run once with `PREPARE=always`.
 - **Raw block tests overwrite the whole device** of every PVC they create.
 - **RWO sharing:** tests 08/09 on XFS or raw block put all pods on the same node (a RWO limit). Use `ACCESS_MODE=ReadWriteMany` with a
   storage that supports multi-node block/filesystem sharing.

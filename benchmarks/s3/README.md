@@ -32,13 +32,15 @@ S="S3_ENDPOINT=http://s3-1:9000,http://s3-2:9000 S3_SECRET_NAME=s3-creds"
 | CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
 | duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
 | warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| cooldown (write/prepare → read) | 0 s | `COOLDOWN=120`, or poll with `COOLDOWN_CMD=...` (see [../README.md](../README.md)) |
 | runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
-| steady-state check of every phase | unsteady above 10 % CoV or 10 % drift | `STEADY_COV=5 STEADY_DRIFT=5` |
+| steady-state / skew checks | unsteady > 10 % CoV/drift; skew > 125 % | `STEADY_COV=5 STEADY_DRIFT=5 SKEW_MAX_PCT=115` |
 | dataset | 16g for IOPS tests and mixes, 4t for 03, 04, 16; objects per thread = `DATASET_SIZE / (OBJ_SIZE × PODS × THREADS)` | `DATASET_SIZE=10t`, `OBJ_SIZE=64k` |
 | latency target, avg/p99 ms | read `30/90`, write `30/90` | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
-Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod and a
-`TARGET ... within / OVER the target` line, and appends one row per phase to `benchmarks/results/summary.csv`.
+Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod, daemon skew (`SKEW%`), and a
+`TARGET ... within / OVER the target` line, writes `env.json` and `commands.sh` (with `$ELBENCHO_S3` and any `--s3secret` masked), and appends one row per phase to `benchmarks/results/summary.csv`.
+With `PREPARE=auto`, matching the StatefulSet marker is followed by a cheap `elbencho --stat` probe of the first and last object under the prefix via the controller; if either object is missing, the runner warns and re-prepares.
 
 ## The tests
 
@@ -138,12 +140,13 @@ Defaults: as 01.
 
 ### 10 – Latency, one request at a time
 
-PUT, then GET of 4k objects with one thread per pod: latency with p99, p99.9, p99.99. The 1000 objects per pod are written once beforehand.  
-Defaults: `BS=4k`, 1 thread, 5 min each phase.
+PUT, then GET of 4k objects with one thread on the first `LAT_PODS` (default `1`) daemon(s): latency with p99, p99.9, p99.99. The 1000 objects per active daemon are written once beforehand. Keeps a multi-pod deployment in place without measuring N concurrent streams; set `LAT_PODS=all` for the old behaviour.  
+Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, 5 min each phase.
 
 ```bash
-./benchmarks/s3/10-latency-qd1.sh $S PODS=1
-./benchmarks/s3/10-latency-qd1.sh $S PODS=1 BS=64k
+./benchmarks/s3/10-latency-qd1.sh $S PODS=4               # 1 active daemon (1 stream)
+./benchmarks/s3/10-latency-qd1.sh $S PODS=4 BS=64k
+./benchmarks/s3/10-latency-qd1.sh $S PODS=4 LAT_PODS=all  # 1 stream on every daemon
 ```
 
 ### 11 – Metadata
@@ -371,8 +374,11 @@ load%     target        ops/s      MiB/s    lat_avg        p50        p99      p
 ./benchmarks/run-suite.sh s3 $S PODS=auto
 ./benchmarks/run-suite.sh s3 $S TESTS="01 02 03 04" PODS=auto CONTINUE=1
 
-# the same tests on two systems, side by side (default: find-max on 01 02 03 04)
-./benchmarks/compare.sh s3 TARGETS="minio=http://minio:9000 ceph=http://rgw:8080" S3_SECRET_NAME=s3-creds
+# the same tests on two systems, side by side (default: find-max on 01 02 03 04; ROUNDS=3 interleaves A/B/A/B)
+./benchmarks/compare.sh s3 TARGETS="minio=http://minio:9000 ceph=http://rgw:8080" S3_SECRET_NAME=s3-creds ROUNDS=3
+
+# bundle a run, sweep, or date with SHA-256 MANIFEST (refuses to bundle if S3_SECRET_KEY / PROM_TOKEN leaks)
+./benchmarks/package.sh benchmarks/results/s3/02-read-iops/<timestamp>
 
 # only deploy the pods and run elbencho yourself (prints the commands)
 ./benchmarks/deploy.sh s3 $S PODS=auto

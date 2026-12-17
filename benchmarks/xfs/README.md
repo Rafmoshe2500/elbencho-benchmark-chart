@@ -25,13 +25,17 @@ B="STORAGE_CLASS=my-xfs-sc"
 | CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
 | duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
 | warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| cooldown (write/prepare → read) | 0 s | `COOLDOWN=120`, or poll with `COOLDOWN_CMD=...` (see [../README.md](../README.md)) |
+| preconditioning | `fill` (1× 1m sequential write) | `PRECOND=none`, `seq2x` (2× 128k), `steady` (SNIA SSS PTS random-write rounds; `PRECOND_BS`, `PRECOND_ROUND_S`, `PRECOND_MAX_ROUNDS`) |
 | runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
-| steady-state check of every phase | unsteady above 10 % CoV or 10 % drift | `STEADY_COV=5 STEADY_DRIFT=5` |
+| steady-state / skew checks | unsteady > 10 % CoV/drift; skew > 125 % | `STEADY_COV=5 STEADY_DRIFT=5 SKEW_MAX_PCT=115` |
 | dataset | 4t (4 TiB) in total; `FILE_SIZE=64g` files; files per pod = `DATASET_SIZE / PODS / 64g` | `DATASET_SIZE=10t`, `FILE_SIZE=16g` |
 | latency target, avg/p99 ms | read `2/5`, write `2/10` (03, 04, 07: × 10) | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
-The dataset is written once per deployment, in 1 MiB blocks (`-b 1m --direct`), by the first test that needs it; the
-other tests reuse it. Tests 08/09 use a second deployment with its own target and dataset.
+The dataset is written once per deployment (default `PRECOND=fill`: 1 MiB blocks, `-b 1m --direct --trunctosize`), by the first test that needs it; the
+other tests reuse it after verifying the first and last file sizes (`/data/f1` and `/data/fN`) on the pods (sampled up to 32 pods). On mismatch the runner warns and re-prepares.
+`PRECOND=seq2x` and `PRECOND=steady` are also supported on XFS (and write `precond.txt`); `PRECOND` is ignored by test 03 with `WRITE_MODE=fresh`.
+Tests 08/09 use a second deployment with its own target and dataset.
 
 Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod and a
 `TARGET ... within / OVER the target` line, and appends one row per phase to `benchmarks/results/summary.csv`.
@@ -47,6 +51,7 @@ Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod).
 ./benchmarks/xfs/01-write-iops.sh $B PODS=4
 ./benchmarks/xfs/01-write-iops.sh $B PODS=auto THREADS=16 IODEPTH=32
 ./benchmarks/xfs/01-write-iops.sh $B PODS=4 BS=8k DURATION=1800   # steady state of the flash
+./benchmarks/xfs/01-write-iops.sh $B PODS=4 PRECOND=steady       # SNIA SSS PTS random-write preconditioning
 ```
 
 ### 02 – Max read IOPS
@@ -131,12 +136,13 @@ Defaults: as 01.
 
 ### 10 – Latency at queue depth 1
 
-4k random read, then 4k random write, one thread, one IO at a time: the pure latency with p99, p99.9, p99.99.  
-Defaults: `BS=4k`, 1 thread, QD1, 5 min each phase.
+4k random read, then 4k random write, one thread, one IO at a time on the first `LAT_PODS` (default `1`) daemon(s): the pure latency with p99, p99.9, p99.99. Keeps a multi-pod deployment in place without measuring N concurrent streams; set `LAT_PODS=all` for the old behaviour.  
+Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, QD1, 5 min each phase.
 
 ```bash
-./benchmarks/xfs/10-latency-qd1.sh $B PODS=1
-./benchmarks/xfs/10-latency-qd1.sh $B PODS=1 BS=16k
+./benchmarks/xfs/10-latency-qd1.sh $B PODS=4               # 1 active daemon (true QD1)
+./benchmarks/xfs/10-latency-qd1.sh $B PODS=4 BS=16k
+./benchmarks/xfs/10-latency-qd1.sh $B PODS=4 LAT_PODS=all  # 1 stream on every daemon
 ```
 
 ### 11 – Metadata
@@ -208,8 +214,11 @@ load%     target        ops/s      MiB/s    lat_avg        p50        p99      p
 ./benchmarks/run-suite.sh xfs $B PODS=auto
 ./benchmarks/run-suite.sh xfs $B TESTS="01 02 03 04" PODS=auto CONTINUE=1
 
-# the same tests on two systems, side by side (default: find-max on 01 02 03 04)
-./benchmarks/compare.sh xfs TARGETS="arrayA=sc-array-a arrayB=sc-array-b"
+# the same tests on two systems, side by side (default: find-max on 01 02 03 04; ROUNDS=3 interleaves A/B/A/B)
+./benchmarks/compare.sh xfs TARGETS="arrayA=sc-array-a arrayB=sc-array-b" ROUNDS=3
+
+# bundle a run, sweep, or date with SHA-256 MANIFEST (checks for literal secrets)
+./benchmarks/package.sh benchmarks/results/xfs/02-read-iops/<timestamp>
 
 # only deploy the pods and run elbencho yourself (prints the commands)
 ./benchmarks/deploy.sh xfs $B PODS=auto

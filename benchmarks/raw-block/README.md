@@ -25,13 +25,17 @@ B="STORAGE_CLASS=my-block-sc"
 | CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
 | duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
 | warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| cooldown (write/prepare → read) | 0 s | `COOLDOWN=120`, or poll with `COOLDOWN_CMD=...` (see [../README.md](../README.md)) |
+| preconditioning | `fill` (1× 1m sequential write) | `PRECOND=none`, `seq2x` (2× 128k), `steady` (SNIA SSS PTS random-write rounds; `PRECOND_BS`, `PRECOND_ROUND_S`, `PRECOND_MAX_ROUNDS`) |
 | runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
-| steady-state check of every phase | unsteady above 10 % CoV or 10 % drift | `STEADY_COV=5 STEADY_DRIFT=5` |
+| steady-state / skew checks | unsteady > 10 % CoV/drift; skew > 125 % | `STEADY_COV=5 STEADY_DRIFT=5 SKEW_MAX_PCT=115` |
 | dataset | 4t (4 TiB) in total; the tested range of every device = `DATASET_SIZE / PODS` | `DATASET_SIZE=10t` |
 | latency target, avg/p99 ms | read `2/5`, write `2/10` (03, 04, 07: × 10) | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
-The dataset is written once per deployment, in 1 MiB blocks (`-b 1m --direct`), by the first test that needs it; the
-other tests reuse it. Tests 08/09 use a second deployment with its own target and dataset.
+The dataset is written once per deployment (default `PRECOND=fill`: 1 MiB sequential blocks, `-b 1m --direct`), by the first test that needs it; the
+other tests reuse it after verifying the recorded PVC UIDs (`elbencho-bench/dataset-pvc-uids`) and `blockdev --getsize64 /dev/elbencho` (when available). On mismatch the runner warns and re-prepares.
+For flash steady-state write testing, use `PRECOND=seq2x` (2× sequential 128k) or `PRECOND=steady` (random-write rounds until SNIA SSS PTS steady state over the last 5 rounds; writes `precond.txt`). A later default `PRECOND=fill` run keeps an existing `seq2x`/`steady` marker intact.
+Tests 08/09 use a second deployment with its own target and dataset.
 
 Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod and a
 `TARGET ... within / OVER the target` line, and appends one row per phase to `benchmarks/results/summary.csv`.
@@ -47,6 +51,8 @@ Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod).
 ./benchmarks/raw-block/01-write-iops.sh $B PODS=4
 ./benchmarks/raw-block/01-write-iops.sh $B PODS=auto THREADS=16 IODEPTH=32
 ./benchmarks/raw-block/01-write-iops.sh $B PODS=4 BS=8k DURATION=1800   # steady state of the flash
+./benchmarks/raw-block/01-write-iops.sh $B PODS=4 PRECOND=seq2x        # 2x sequential 128k preconditioning
+./benchmarks/raw-block/01-write-iops.sh $B PODS=4 PRECOND=steady PRECOND_BS=4k PRECOND_ROUND_S=60 PRECOND_MAX_ROUNDS=25
 ```
 
 ### 02 – Max read IOPS
@@ -58,6 +64,7 @@ Defaults: `BS=4k` `THREADS=16` `IODEPTH=16`.
 ./benchmarks/raw-block/02-read-iops.sh $B PODS=4
 ./benchmarks/raw-block/02-read-iops.sh $B PODS=auto IODEPTH=64
 ./benchmarks/raw-block/02-read-iops.sh $B PODS=4 DATASET_SIZE=8t   # a dataset far beyond the cache
+./benchmarks/raw-block/02-read-iops.sh $B PODS=4 PREPARE=always COOLDOWN=120   # let write caches / SCM drain before reading
 ```
 
 ### 03 – Max write throughput
@@ -130,12 +137,13 @@ Defaults: as 01.
 
 ### 10 – Latency at queue depth 1
 
-4k random read, then 4k random write, one thread, one IO at a time: the pure latency with p99, p99.9, p99.99.  
-Defaults: `BS=4k`, 1 thread, QD1, 5 min each phase.
+4k random read, then 4k random write, one thread, one IO at a time on the first `LAT_PODS` (default `1`) daemon(s): the pure latency with p99, p99.9, p99.99. Keeps a multi-pod deployment (e.g. `PODS=auto`) in place without measuring N concurrent streams; set `LAT_PODS=all` for the old behaviour.  
+Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, QD1, 5 min each phase.
 
 ```bash
-./benchmarks/raw-block/10-latency-qd1.sh $B PODS=1
-./benchmarks/raw-block/10-latency-qd1.sh $B PODS=1 BS=16k
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=4               # 1 active daemon (true QD1)
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=4 BS=16k
+./benchmarks/raw-block/10-latency-qd1.sh $B PODS=4 LAT_PODS=all  # 1 stream on every daemon
 ```
 
 ### 17 – Find the maximum within the latency target
@@ -196,8 +204,11 @@ load%     target        ops/s      MiB/s    lat_avg        p50        p99      p
 ./benchmarks/run-suite.sh raw-block $B PODS=auto
 ./benchmarks/run-suite.sh raw-block $B TESTS="01 02 03 04" PODS=auto CONTINUE=1
 
-# the same tests on two systems, side by side (default: find-max on 01 02 03 04)
-./benchmarks/compare.sh raw-block TARGETS="arrayA=sc-array-a arrayB=sc-array-b"
+# the same tests on two systems, side by side (default: find-max on 01 02 03 04; ROUNDS=3 interleaves A/B/A/B)
+./benchmarks/compare.sh raw-block TARGETS="arrayA=sc-array-a arrayB=sc-array-b" ROUNDS=3
+
+# bundle a run, sweep, or date with SHA-256 MANIFEST (checks for literal secrets)
+./benchmarks/package.sh benchmarks/results/raw-block/02-read-iops/<timestamp>
 
 # only deploy the pods and run elbencho yourself (prints the commands)
 ./benchmarks/deploy.sh raw-block $B PODS=auto
