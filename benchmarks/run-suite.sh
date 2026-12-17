@@ -15,15 +15,18 @@ if [ ! -f "$D/$P/profile.env" ]; then
 fi
 TESTS=${TESTS:-}
 PROFILE=${PROFILE:-}
+PLAN=${PLAN:-0}
 args=()
 for kv in "$@"; do
   case $kv in
     TESTS=*) TESTS=${kv#TESTS=} ;;
     CONTINUE=*) CONTINUE=${kv#CONTINUE=} ;;
     PROFILE=*) PROFILE=${kv#PROFILE=}; args+=("$kv") ;;
+    PLAN=*) PLAN=${kv#PLAN=} ;;
     *) args+=("$kv") ;;
   esac
 done
+case "$PLAN" in 0|1) ;; *) echo "ERROR: PLAN must be 0 or 1, got '$PLAN'" >&2; exit 1 ;; esac
 BENCH_DIR=$D
 # shellcheck source=benchmarks/lib/profile.sh
 source "$D/lib/profile.sh"
@@ -143,6 +146,41 @@ done
 if [ "$noglob_was" = 0 ]; then set +f; fi
 
 echo "resolved tests ($P, ${#RESOLVED_NUMS[@]}): ${RESOLVED_LABELS[*]}"
+
+if [ "$PLAN" = 1 ]; then
+  # shellcheck source=benchmarks/lib/plan.sh
+  source "$D/lib/plan.sh"
+  _PLAN_SUITE_TF=$(mktemp)
+  _PLAN_SUITE_PREP=$(mktemp)
+  trap 'rm -f "${_PLAN_SUITE_TF:-}" "${_PLAN_SUITE_PREP:-}"' EXIT
+  export PLAN_SEEN_PREP="$_PLAN_SUITE_PREP"
+  echo "=== SUITE PLAN: $P (${#RESOLVED_NUMS[@]} test(s)${PROFILE:+, profile: $PROFILE}) ==="
+  failed=""
+  prev_wrote=0; prev_name=""
+  for t in "${RESOLVED_NUMS[@]}"; do
+    echo
+    if ! env PLAN=1 PLAN_CHILD=1 PLAN_TIME_FILE="$_PLAN_SUITE_TF" PREV_PHASE_WROTE="$prev_wrote" PREV_PHASE_NAME="$prev_name" \
+         "$D/lib/run.sh" "$P" "$t" ${args[@]+"${args[@]}"}; then
+      failed="$failed $t"
+      if [ "${CONTINUE:-0}" != 1 ]; then break; fi
+    else
+      case "$t" in
+        01|03|05|06|07|09|10) prev_wrote=1; prev_name="test-$t" ;;
+        02|04|08|16) prev_wrote=0; prev_name="test-$t" ;;
+      esac
+    fi
+  done
+  IFS='|' read -r pmin pmax mmin mmax put mut <<< "$(plan_sum_file "$_PLAN_SUITE_TF")"
+  tut=$(plan_merge_csv "$put" "$mut")
+  echo
+  echo "Estimated suite total time: $(plan_fmt_est $((pmin + mmin)) $((pmax + mmax)) "$tut")"
+  echo "PLAN=1: plan only, nothing was run."
+  if [ -n "$failed" ]; then
+    echo "FAILED plan for tests:$failed" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 failed=""
 prev_wrote=0; prev_name=""

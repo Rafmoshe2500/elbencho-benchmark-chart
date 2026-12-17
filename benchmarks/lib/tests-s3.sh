@@ -79,6 +79,22 @@ s3_verify_ranks() {   # s3_verify_ranks <prefix-with-trailing-slash> <n_obj_per_
 }
 
 s3_need_prepare_ranks() {   # s3_need_prepare_ranks <kind> <sig> <prefix> <n_obj> <ranks>
+  if [ "${PLAN:-0}" = 1 ]; then
+    if need_prepare_ranks "$1" "$2" "$5"; then
+      plan_add_prep_note "yes ($1: marker missing/changed or PREPARE=always for $2, ranks>=$5)"
+      return 0
+    fi
+    if [ "$PREPARE" = never ]; then
+      plan_add_prep_note "no ($1: PREPARE=never)"
+      return 1
+    fi
+    if plan_marker_is_simulated "$1"; then
+      plan_add_prep_note "no ($1: prepared earlier in this plan)"
+      return 1
+    fi
+    plan_add_prep_note "no ($1: marker matches $2; objects not exec-verified in PLAN=1)"
+    return 1
+  fi
   if need_prepare_ranks "$1" "$2" "$5"; then return 0; fi
   if [ "$PREPARE" = never ]; then return 1; fi
   if ! s3_verify_ranks "$3" "$4" "$5"; then
@@ -121,15 +137,26 @@ mix_test() {
   maxb=$(echo "$BS_MIX" | tr ',' '\n' | cut -d: -f1 | awk '
     function b(x){u=tolower(substr(x,length(x)));n=x+0;if(u=="k")n*=1024;else if(u=="m")n*=1048576;else if(u=="g")n*=1073741824;return n}
     {v=b($1); if(v>m)m=v} END{print m}')
-  ctl "mkdir -p $REMOTE_DIR && echo '$BS_MIX' | tr ',' '\n' | awk -v n=$MIX_OBJECTS '
-    function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;return v}
-    { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
-    END { srand(42); for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_note "generate treefile $tree ($MIX_OBJECTS objects of $BS_MIX) in controller pod"
+  else
+    ctl "mkdir -p $REMOTE_DIR && echo '$BS_MIX' | tr ',' '\n' | awk -v n=$MIX_OBJECTS '
+      function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;return v}
+      { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
+      END { srand(42); for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
+  fi
   local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS" do_prep=0 last_i
   if need_prepare "$prefix" "$sig"; then
     do_prep=1
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes ($prefix: marker missing/changed or PREPARE=always for $sig)"; fi
   elif [ "$PREPARE" = never ]; then
-    :
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "no ($prefix: PREPARE=never)"; fi
+  elif [ "${PLAN:-0}" = 1 ]; then
+    if plan_marker_is_simulated "$prefix"; then
+      plan_add_prep_note "no ($prefix: prepared earlier in this plan)"
+    else
+      plan_add_prep_note "no ($prefix: marker matches $sig; objects not exec-verified in PLAN=1)"
+    fi
   else
     last_i=$((MIX_OBJECTS - 1))
     if ! s3_stat_paths "$BUCKETS_PATH/$prefix/r/d0/o0" "$BUCKETS_PATH/$prefix/r/d$((last_i % 100))/o$last_i"; then
@@ -165,10 +192,20 @@ pgd_test() {
   tree=/tmp/eb/pgd-tree-$RUN_ID.txt
   pfx="pgd/${MATRIX_ID:-$RUN_ID}/$OBJ_CLASS-p$PODS-t$THREADS/"
   eb mkbucket-matrix 0 ELBENCHO_HOSTS -d -t 1 "$bucket"
-  out=$(ctl "mkdir -p /tmp/eb && awk -v n=$PGD_OBJECTS -v lo=$lo -v hi=$hi -v seed=$(( ${MATRIX_SEED:-42} + PODS * 100 + THREADS )) -v f=$tree '$PGD_AWK'")
-  read -r nobj PGD_BYTES <<< "$out"
-  [ "${nobj:-0}" = "$PGD_OBJECTS" ] && [ "${PGD_BYTES:-0}" -gt 0 ] 2>/dev/null || die "creating the object list in the controller pod failed: $out"
-  echo "PGD_BYTES=$PGD_BYTES" >> "$RUN_DIR/params.env"
+  if [ "${PLAN:-0}" = 1 ]; then
+    PGD_BYTES=$(( PGD_OBJECTS * (lo + hi) / 2 ))
+    plan_note "generate treefile $tree ($PGD_OBJECTS objects, $(hr "$lo") - $(hr "$hi"), ~$(hr "$PGD_BYTES")) in controller pod"
+    if [ "$MATRIX_MODE" = time ] && [ "$phases" != delete ]; then
+      plan_add_prep_note "yes (pgd time mode writes $PGD_OBJECTS $OBJ_CLASS objects once before measured PUT/GET)"
+    else
+      plan_add_prep_note "no (pgd $MATRIX_MODE mode, phases=$phases)"
+    fi
+  else
+    out=$(ctl "mkdir -p /tmp/eb && awk -v n=$PGD_OBJECTS -v lo=$lo -v hi=$hi -v seed=$(( ${MATRIX_SEED:-42} + PODS * 100 + THREADS )) -v f=$tree '$PGD_AWK'")
+    read -r nobj PGD_BYTES <<< "$out"
+    [ "${nobj:-0}" = "$PGD_OBJECTS" ] && [ "${PGD_BYTES:-0}" -gt 0 ] 2>/dev/null || die "creating the object list in the controller pod failed: $out"
+    echo "PGD_BYTES=$PGD_BYTES" >> "$RUN_DIR/params.env"
+  fi
   log "$PGD_OBJECTS objects, $(hr "$PGD_BYTES") in total (avg $(hr $(( PGD_BYTES / PGD_OBJECTS )))), prefix $bucket/$pfx (phases: $phases)"
   c=(-t "$THREADS" --treefile "$tree" --treerand -b "$hi" --s3objprefix "$pfx" --lathisto --cpu)
   local tp=() td=() left=0 done_n
@@ -195,8 +232,12 @@ pgd_test() {
   if [ "$phases" != put-get ] && [ -z "$RUN_FAILED" ]; then
     if ! eb delete 1 ELBENCHO_HOSTS -F "${c[@]}" ${td[@]+"${td[@]}"} "$bucket"; then RUN_FAILED=delete
     elif [ "$MATRIX_MODE" = time ]; then   # DELETE stopped by the time limit: the rest is removed below
-      done_n=$(ctl "cat $REMOTE_DIR/delete.csv" 2>/dev/null | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next } /^[0-9]/ { print $(h["entries [last]"]); exit }')
-      [ "${done_n:-0}" -ge "$PGD_OBJECTS" ] 2>/dev/null || { left=1; log "DELETE reached the ${DURATION}s limit after ${done_n:-?} of $PGD_OBJECTS objects"; }
+      if [ "${PLAN:-0}" = 1 ]; then
+        plan_note "if DELETE stops at ${DURATION}s before $PGD_OBJECTS objects, remaining objects are removed (unmeasured)"
+      else
+        done_n=$(ctl "cat $REMOTE_DIR/delete.csv" 2>/dev/null | awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) h[$i] = i; next } /^[0-9]/ { print $(h["entries [last]"]); exit }')
+        [ "${done_n:-0}" -ge "$PGD_OBJECTS" ] 2>/dev/null || { left=1; log "DELETE reached the ${DURATION}s limit after ${done_n:-?} of $PGD_OBJECTS objects"; }
+      fi
     fi
   fi
   if [ -n "$RUN_FAILED" ] || [ "$left" = 1 ]; then
@@ -210,7 +251,7 @@ pgd_test() {
       warn "leaving any written objects under $bucket/$pfx (no deletes during the PUT/GET pass)"
     fi
   fi
-  ctl "rm -f $tree" || true
+  if [ "${PLAN:-0}" != 1 ]; then ctl "rm -f $tree" || true; fi
 }
 
 # awk functions: ISO 8601 time ("2026-11-23T06:29:16.557+0000") <-> epoch seconds (no mktime / strftime in mawk)
@@ -373,12 +414,21 @@ post_summary() {
 # DURATION s) and removed afterwards (not measured; keys that were never written count as deleted).
 s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
   local p="fresh/$RUN_ID/" rc=0 nb=$BUCKETS
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_add_prep_note "no (WRITE_MODE=fresh writes new keys under <bucket>/$p and removes them afterwards)"
+  fi
   log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s), removed afterwards"
   eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "$@" --s3objprefix "$p" --timelimit "$DURATION" "$BUCKETS_PATH" || rc=$?
   # Remove every object under the prefix, whatever each thread managed to write: list + DeleteObjects (batches of
   # 1000) from one daemon, one thread per bucket. S3 without DeleteObjects: key by key over all -N keys of every thread.
   [ "$LAYOUT" = single ] && nb=1
   log "removing the objects of the fresh run (not measured): list + delete everything under <bucket>/$p"
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_add_untimed prep "fresh-cleanup"
+    plan_record_step "fresh-cleanup" unmeasured 0 0 "untimed" \
+      "elbencho \$ELBENCHO_S3 --hosts \"\${ELBENCHO_HOSTS%%,*}\" -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" prep
+    return 0
+  fi
   if ! ctl_run "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" --nolive -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" \
        >> "$RUN_DIR/console.log" 2>&1; then
     warn "multi-object delete failed - deleting key by key"

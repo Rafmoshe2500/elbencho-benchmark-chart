@@ -9,7 +9,7 @@ set -euo pipefail
 BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 REPO_DIR=$(cd "$BENCH_DIR/.." && pwd)
 
-log()  { printf '\033[1;34m[bench]\033[0m %s\n' "$*" >&2; }
+log()  { if [ "${PLAN_QUIET_LOG:-0}" = 1 ]; then return 0; fi; printf '\033[1;34m[bench]\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m[bench] WARNING:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[bench] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
@@ -113,9 +113,19 @@ done
 # shellcheck source=benchmarks/lib/profile.sh
 source "$BENCH_DIR/lib/profile.sh"
 load_profile run
+: "${PLAN:=0}"
+if [ -n "${MATRIX_PLAN:-}" ]; then
+  case "$MATRIX_PLAN" in 0|1) ;; *) die "MATRIX_PLAN must be 0 or 1, got '$MATRIX_PLAN'" ;; esac
+  if [ "$MATRIX_PLAN" = 1 ]; then PLAN=1; PLAN_VIA_MATRIX=1; fi
+fi
+case "$PLAN" in 0|1) ;; *) die "PLAN must be 0 or 1, got '$PLAN'" ;; esac
+# shellcheck source=benchmarks/lib/plan.sh
+source "$BENCH_DIR/lib/plan.sh"
 USER_THREADS=${THREADS:-}; USER_BS=${BS:-}; USER_IODEPTH=${IODEPTH:-}; USER_DURATION=${DURATION:-}
-command -v kubectl >/dev/null || die "kubectl not found"
-command -v helm >/dev/null || die "helm not found"
+if [ "$PLAN" != 1 ]; then
+  command -v kubectl >/dev/null || die "kubectl not found"
+  command -v helm >/dev/null || die "helm not found"
+fi
 
 # ---------------------------------------------------------------- defaults ---
 # Global defaults (protocol profile and per-test defaults come on top; KEY=VALUE always wins).
@@ -325,7 +335,7 @@ if [ "$TEST" = 18 ]; then
   : "${MATRIX_THREADS:=1 2 4 8 16 32}"
   : "${MATRIX_SIZES:=large small}"
   : "${CONTINUE:=1}"             # 1 = go on with the next cell after a failed one (its rows say "failed")
-  mkdir -p "$RESULTS_DIR"
+  if [ "$PLAN" != 1 ]; then mkdir -p "$RESULTS_DIR"; fi
   if [ -n "${MATRIX_RESUME:-}" ]; then
     MATRIX_ID=$(basename "${MATRIX_RESUME%.csv}")
     [ -f "$RESULTS_DIR/$MATRIX_ID.csv" ] && [ -f "$RESULTS_DIR/$MATRIX_ID.grid" ] || die "MATRIX_RESUME: $RESULTS_DIR/$MATRIX_ID.csv / .grid not found"
@@ -336,6 +346,8 @@ if [ "$TEST" = 18 ]; then
     else
       log "resuming $MATRIX_ID: cells with all three results are skipped, the others run (again)"
     fi
+  elif [ "$PLAN" = 1 ]; then
+    MATRIX_ID=matrix-RUN_ID${MATRIX_TAG:+-$MATRIX_TAG}
   else
     MATRIX_ID=matrix-$(date +%Y%m%d-%H%M%S)${MATRIX_TAG:+-$MATRIX_TAG}
   fi
@@ -346,7 +358,7 @@ if [ "$TEST" = 18 ]; then
   done
   MATRIX_CSV="$RESULTS_DIR/$MATRIX_ID.csv"
   export MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX
-  if [ -z "${MATRIX_RESUME:-}" ]; then
+  if [ "$PLAN" != 1 ] && [ -z "${MATRIX_RESUME:-}" ]; then
     for v in MATRIX_MODE MATRIX_DELETE MATRIX_SEED DURATION MATRIX_PODS MATRIX_THREADS MATRIX_SIZES MATRIX_LARGE MATRIX_SMALL MATRIX_LARGE_OBJS MATRIX_LARGE_MIN \
              MATRIX_LARGE_MAX MATRIX_SMALL_OBJS MATRIX_SMALL_MIN MATRIX_SMALL_MAX; do printf '%s=%q\n' "$v" "${!v}"; done > "$RESULTS_DIR/$MATRIX_ID.grid"
     echo "$MATRIX_HDR" > "$MATRIX_CSV"
@@ -357,6 +369,11 @@ if [ "$TEST" = 18 ]; then
   step=$([ "$MATRIX_DELETE" = end ] && echo 2 || echo 3)
   # the plan: objects and data per cell. elbencho uploads the object list (treefile) to every pod before each
   # phase, so its size x PODS is what the controller pod sends per phase
+  if [ "$PLAN" = 1 ]; then
+    echo "=== PLAN: $PROTO 18-put-get-delete-matrix (${ncell} cells, ${total} tests${PROFILE:+, profile: $PROFILE}) ==="
+    printf 'Matrix: mode=%s  delete=%s  duration=%ss  warmup=%ss  bucket=%s-matrix  namespace=%s  release=%s-s3\n' \
+      "$MATRIX_MODE" "$MATRIX_DELETE" "$DURATION" "${WARMUP:-0}" "$BUCKET_PREFIX" "$NAMESPACE" "$RELEASE_PREFIX"
+  fi
   {
     printf '%-9s %-6s %5s %7s %8s %9s %10s %18s\n' tests class pods threads objects obj/thr data "treefile x pods"
     n=0; tobj=0; tdata=0
@@ -384,8 +401,42 @@ if [ "$TEST" = 18 ]; then
     else
       echo "Mode count: every phase handles every object of its cell once; the time depends on the storage."
     fi
-  } | tee "$RESULTS_DIR/$MATRIX_ID.plan"
-  [ "${MATRIX_PLAN:-0}" = 1 ] && { log "MATRIX_PLAN=1: plan only, nothing was run"; exit 0; }
+  } | if [ "$PLAN" = 1 ]; then cat; else tee "$RESULTS_DIR/$MATRIX_ID.plan"; fi
+  if [ "$PLAN" = 1 ]; then
+    first_p=$(awk '{print $1}' <<< "$MATRIX_PODS")
+    first_s=$(awk '{print $1}' <<< "$MATRIX_SIZES")
+    first_t=$(awk '{print $1}' <<< "$MATRIX_THREADS")
+    first_phases=$([ "$MATRIX_DELETE" = end ] && echo put-get || echo all)
+    mw=${WARMUP:-0}
+    echo
+    echo "--- First cell (1 of $ncell): PODS=$first_p THREADS=$first_t OBJ_CLASS=$first_s ---"
+    env PLAN=1 PLAN_CHILD=1 MATRIX_PLAN=0 PLAN_TIME_FILE="" "$0" "$PROTO" pgd \
+      PODS="$first_p" THREADS="$first_t" OBJ_CLASS="$first_s" MATRIX_ID="$MATRIX_ID" PGD_PHASES="$first_phases" KEEP=1
+    if [ "$ncell" -gt 1 ]; then
+      echo "... plus $((ncell - 1)) more cell(s) listed in the matrix table above"
+    fi
+    if [ "$MATRIX_DELETE" = end ]; then
+      echo "... followed by Pass 2: DELETE for all $ncell cell(s) in reverse pod order: $rev_pods"
+    fi
+    if [ "${KEEP:-1}" != 1 ] && [ "${PLAN_CHILD:-0}" != 1 ]; then
+      echo "[cleanup] KEEP=0: would remove release $RELEASE_PREFIX-s3"
+    fi
+    if [ "$MATRIX_MODE" = time ]; then
+      mmin=$(( ncell * 2 * (DURATION + mw) ))
+      mmax=$(( ncell * (3 * DURATION + 2 * mw) ))
+      echo "Estimated total time: $(plan_fmt_est "$mmin" "$mmax" "prepare,mkbucket-matrix")"
+      plan_emit_time 0 0 "$mmin" "$mmax" "prepare,mkbucket-matrix" ""
+    else
+      echo "Estimated total time: $(plan_fmt_est 0 0 "mkbucket-matrix,put,get,delete")"
+      plan_emit_time 0 0 0 0 "mkbucket-matrix" "put,get,delete"
+    fi
+    if [ "${PLAN_VIA_MATRIX:-0}" = 1 ]; then
+      log "MATRIX_PLAN=1 (alias for PLAN=1): plan only, nothing was run"
+    else
+      log "PLAN=1: plan only, nothing was run"
+    fi
+    exit 0
+  fi
   nfail=0
   if [ "$MATRIX_DELETE" = per-cell ]; then
     cell_rows() { awk -F, -v a="$1" 'NR > 1 && $1 > a && $1 <= a + 3' "$MATRIX_CSV"; }   # the 3 rows of the cell after test a
@@ -555,6 +606,48 @@ if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && ! [[ $TEST =~ ^(0[1-9]|1[
   warn "REPEATS=$REPEATS applies to tests 01-11, 16 and the sweeps 12/17 (test 19: one run per load) - test $TEST runs once"
 fi
 if [ "$REPEATS" -gt 1 ] && [ -z "${REPEAT_IDX:-}" ] && [[ $TEST =~ ^(0[1-9]|1[0-16])$ ]]; then
+  if [ "$PLAN" = 1 ]; then
+    echo "=== PLAN: $PROTO $TEST-$TNAME (REPEATS=$REPEATS${PROFILE:+, profile: $PROFILE}) ==="
+    _PLAN_RTF=$(mktemp)
+    _PLAN_RPREP_OWN=0
+    if [ -z "${PLAN_SEEN_PREP:-}" ]; then
+      export PLAN_SEEN_PREP
+      PLAN_SEEN_PREP=$(mktemp)
+      _PLAN_RPREP_OWN=1
+    fi
+    trap 'rm -f "${_PLAN_RTF:-}"; if [ "${_PLAN_RPREP_OWN:-0}" = 1 ]; then rm -f "${PLAN_SEEN_PREP:-}"; fi' EXIT
+    echo "--- Repeat 1 of $REPEATS ---"
+    child_next
+    env "${CHILD_ARGS[@]}" REPEAT_IDX=1 PLAN=1 PLAN_CHILD=1 PLAN_TIME_FILE="$_PLAN_RTF" "$0" "$PROTO" "$TEST"
+    IFS='|' read -r pmin pmax mmin mmax put mut <<< "$(plan_sum_file "$_PLAN_RTF")"
+    # Subsequent repeats reuse the prepared dataset; cooldown applies when a test writes AND reads.
+    cd_lo=0; cd_hi=0
+    if [ "$COOLDOWN" -gt 0 ] && [[ $TEST =~ ^(05|06|07|10)$ ]]; then
+      cd_hi=$(( (REPEATS - 1) * COOLDOWN ))
+      if [ -z "$COOLDOWN_CMD" ]; then cd_lo=$cd_hi; fi
+      echo "--- Repeats 2..$REPEATS ($((REPEATS - 1)) more identical repeat(s); dataset reused, KEEP=1 between repeats, cooldown ${COOLDOWN}s before each) ---"
+    else
+      echo "--- Repeats 2..$REPEATS ($((REPEATS - 1)) more identical repeat(s); dataset reused, KEEP=1 between repeats) ---"
+    fi
+    if [ "$KEEP" != 1 ] && [ "${PLAN_CHILD:-0}" != 1 ]; then
+      rrel="$RELEASE_PREFIX-$([ "$PROTO" = raw-block ] && echo blk || echo "$PROTO")"
+      if [ "$FAMILY" != s3 ] && [[ $TEST =~ ^(08|09|14|15)$ ]]; then rrel="$rrel-single"; fi
+      echo "[cleanup] KEEP=0: would remove release $rrel after the last repeat"
+    fi
+    tot_mmin=$(( REPEATS * mmin + cd_lo ))
+    tot_mmax=$(( REPEATS * mmax + cd_hi ))
+    tut=$(plan_merge_csv "$put" "$mut")
+    if [ "${PLAN_CHILD:-0}" != 1 ]; then
+      echo "Estimated total time: $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+    else
+      echo "Estimated step time:  $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+    fi
+    plan_emit_time "$pmin" "$pmax" "$tot_mmin" "$tot_mmax" "$put" "$mut"
+    rm -f "$_PLAN_RTF"
+    if [ "$_PLAN_RPREP_OWN" = 1 ]; then rm -f "$PLAN_SEEN_PREP"; fi
+    trap - EXIT
+    exit 0
+  fi
   : "${REPEAT_ID:=rep-$(date +%Y%m%d-%H%M%S)-$PROTO-$TEST}"; export REPEAT_ID
   mkdir -p "$RESULTS_DIR"; rfail=0
   for i in $(seq 1 "$REPEATS"); do
@@ -625,6 +718,78 @@ if [ "$TEST" = 12 ] || [ "$TEST" = 17 ]; then
   case "$SWEEP_S3_DATASET" in same|subset) ;; *) die "SWEEP_S3_DATASET must be same or subset" ;; esac
   if [ "$FAMILY" = s3 ] && [ -n "$SWEEP_THREADS" ] && [[ $SWEEP_TEST =~ ^(02|04|08|16)$ ]] && [ "$SWEEP_S3_DATASET" = subset ]; then
     PREP_MIN_THREADS=$(printf '%s\n' $SWEEP_THREADS | sort -n | tail -1); export PREP_MIN_THREADS
+  fi
+  if [ "$PLAN" = 1 ]; then
+    lvar=""; if [ "$(wc -w <<< "$SWEEP_IODEPTH")" -gt 1 ]; then lvar=q; elif [ "$(wc -w <<< "$SWEEP_THREADS")" -gt 1 ]; then lvar=t; fi
+    ncombo=$(( $(wc -w <<< "${SWEEP_PODS_PER_NODE:-_}") * $(wc -w <<< "$SWEEP_PODS") * $(wc -w <<< "${SWEEP_NCONNECT:-_}") * $(wc -w <<< "${SWEEP_DATASET_SIZE:-_}") ))
+    echo "=== PLAN: $PROTO $TEST-$TNAME (sweep of test $SWEEP_TEST${PROFILE:+, profile: $PROFILE}) ==="
+    printf 'Sweep settings: metric=%s  FIND_STOP=%s  FIND_REFINE=%s  REPEATS=%s' "$SWEEP_METRIC" "$FIND_STOP" "$FIND_REFINE" "$REPEATS"
+    if [ -n "${DATASET_PODS:-}" ]; then printf '  DATASET_PODS=%s' "$DATASET_PODS"; fi
+    if [ "$FAMILY" = s3 ]; then printf '  SWEEP_S3_DATASET=%s' "$SWEEP_S3_DATASET"; fi
+    if [ -n "${PREP_MIN_THREADS:-}" ]; then printf '  PREP_MIN_THREADS=%s' "$PREP_MIN_THREADS"; fi
+    printf '\nTarget: %s\n' "$(slo_text "$SWEEP_TEST")"
+    printf '%-5s %-6s %-4s %-8s %-10s %-7s %-7s\n' step pods ppn nconnect dataset threads iodepth
+    nsteps=0; first_extra=()
+    for ppn in ${SWEEP_PODS_PER_NODE:-_}; do
+      for p in $SWEEP_PODS; do
+        for n in ${SWEEP_NCONNECT:-_}; do
+          for z in ${SWEEP_DATASET_SIZE:-_}; do
+            for t in ${SWEEP_THREADS:-_}; do
+              for q in ${SWEEP_IODEPTH:-_}; do
+                nsteps=$((nsteps + 1))
+                printf '%-5d %-6s %-4s %-8s %-10s %-7s %-7s\n' "$nsteps" "$p" "${ppn/_/-}" "${n/_/-}" "${z/_/-}" "${t/_/-}" "${q/_/-}"
+                if [ "$nsteps" -eq 1 ]; then
+                  child_next
+                  first_extra=(PODS="$p" "${CHILD_ARGS[@]}")
+                  if [ "$n" != _ ]; then first_extra+=(NCONNECT="$n"); fi
+                  if [ "$t" != _ ]; then first_extra+=(THREADS="$t"); fi
+                  if [ "$q" != _ ]; then first_extra+=(IODEPTH="$q"); fi
+                  if [ "$ppn" != _ ]; then first_extra+=(PODS_PER_NODE="$ppn"); fi
+                  if [ "$z" != _ ]; then first_extra+=("DATASET_SIZE=$z" CACHE_CHECK=warn); fi
+                fi
+              done
+            done
+          done
+        done
+      done
+    done
+    refine_max=0
+    if [ "$FIND_STOP" = 1 ] && [ -n "$lvar" ] && [ "${FIND_REFINE:-0}" -gt 0 ]; then
+      refine_max=$(( ncombo * FIND_REFINE ))
+      echo "(FIND_STOP=1: may stop early on target/client/net/flat; up to $refine_max bisection refinement step(s) if target is missed)"
+    elif [ "$FIND_STOP" = 1 ]; then
+      echo "(FIND_STOP=1: may stop early on target/client/net/flat)"
+    fi
+    _PLAN_STF=$(mktemp)
+    trap 'rm -f "${_PLAN_STF:-}"' EXIT
+    echo
+    echo "--- Step 1 of $nsteps ---"
+    env PLAN=1 PLAN_CHILD=1 PLAN_TIME_FILE="$_PLAN_STF" "$0" "$PROTO" "$SWEEP_TEST" "${first_extra[@]}"
+    IFS='|' read -r pmin pmax mmin mmax put mut <<< "$(plan_sum_file "$_PLAN_STF")"
+    if [ "$nsteps" -gt 1 ]; then
+      echo "... plus $((nsteps - 1)) more step(s) listed above"
+    fi
+    if [ "$KEEP" != 1 ] && [ "${PLAN_CHILD:-0}" != 1 ]; then
+      srel="$RELEASE_PREFIX-$([ "$PROTO" = raw-block ] && echo blk || echo "$PROTO")"
+      if [ "$FAMILY" != s3 ] && [[ $SWEEP_TEST =~ ^(08|09|14|15)$ ]]; then srel="$srel-single"; fi
+      echo "[cleanup] KEEP=0: would remove release $srel after the last step"
+    fi
+    min_steps=$nsteps; max_steps=$((nsteps + refine_max))
+    if [ "$FIND_STOP" = 1 ]; then min_steps=$ncombo; fi
+    extra_ut="$mut"
+    if [ "$(wc -w <<< "$SWEEP_DATASET_SIZE")" -gt 1 ]; then extra_ut=$(plan_merge_csv "$extra_ut" "prepare-per-dataset"); fi
+    if [ "$FAMILY" = s3 ] && [ "$SWEEP_S3_DATASET" = same ] && [ "$(wc -w <<< "$SWEEP_THREADS")" -gt 1 ]; then extra_ut=$(plan_merge_csv "$extra_ut" "prepare-per-threads"); fi
+    tot_mmin=$(( min_steps * mmin )); tot_mmax=$(( max_steps * mmax ))
+    tut=$(plan_merge_csv "$put" "$extra_ut")
+    if [ "${PLAN_CHILD:-0}" != 1 ]; then
+      echo "Estimated total time: $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+    else
+      echo "Estimated item time:  $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+    fi
+    plan_emit_time "$pmin" "$pmax" "$tot_mmin" "$tot_mmax" "$put" "$extra_ut"
+    rm -f "$_PLAN_STF"
+    trap - EXIT
+    exit 0
   fi
   mkdir -p "$RESULTS_DIR"
   STEPS="$RESULTS_DIR/$SWEEP_ID.tsv"; : > "$STEPS"
@@ -781,6 +946,47 @@ if [ "$TEST" = 19 ]; then
     cargs+=(IODEPTH="$IODEPTH")
   fi
   [ -n "${THREADS:-}" ] && cargs+=(THREADS="$THREADS")
+  if [ "$PLAN" = 1 ]; then
+    pct_list=()
+    for pct in $CURVE_PCTS; do
+      if [ "$pct" != 100 ]; then pct_list+=("$pct"); fi
+    done
+    npts=$(( 1 + ${#pct_list[@]} ))
+    echo "=== PLAN: $PROTO 19-latency-curve (test $SWEEP_TEST${PROFILE:+, profile: $PROFILE}) ==="
+    echo "Planned points ($npts total):"
+    echo "  1. 100% (unlimited reference)"
+    ci=1
+    for pct in ${pct_list[@]+"${pct_list[@]}"}; do
+      ci=$((ci + 1))
+      printf '  %d. %s%% (%s <bytes/s computed from 100%% run>)\n' "$ci" "$pct" "$lim"
+    done
+    _PLAN_CTF=$(mktemp)
+    trap 'rm -f "${_PLAN_CTF:-}"' EXIT
+    echo
+    echo "--- Point 1 of $npts (100% unlimited) ---"
+    child_next
+    env PLAN=1 PLAN_CHILD=1 PLAN_TIME_FILE="$_PLAN_CTF" "$0" "$PROTO" "$SWEEP_TEST" REPEATS=1 "${CHILD_ARGS[@]}" ${cargs[@]+"${cargs[@]}"}
+    IFS='|' read -r pmin pmax mmin mmax put mut <<< "$(plan_sum_file "$_PLAN_CTF")"
+    if [ "${#pct_list[@]}" -gt 0 ]; then
+      echo "... plus ${#pct_list[@]} rate-limited point(s): ${pct_list[*]}% (using $lim per thread from the 100% run)"
+    fi
+    if [ "$KEEP" != 1 ] && [ "${PLAN_CHILD:-0}" != 1 ]; then
+      crel="$RELEASE_PREFIX-$([ "$PROTO" = raw-block ] && echo blk || echo "$PROTO")"
+      if [ "$FAMILY" != s3 ] && [[ $SWEEP_TEST =~ ^(08|09|14|15)$ ]]; then crel="$crel-single"; fi
+      echo "[cleanup] KEEP=0: would remove release $crel after the last point"
+    fi
+    tot_mmin=$(( npts * mmin )); tot_mmax=$(( npts * mmax ))
+    tut=$(plan_merge_csv "$put" "$mut")
+    if [ "${PLAN_CHILD:-0}" != 1 ]; then
+      echo "Estimated total time: $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+    else
+      echo "Estimated item time:  $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+    fi
+    plan_emit_time "$pmin" "$pmax" "$tot_mmin" "$tot_mmax" "$put" "$mut"
+    rm -f "$_PLAN_CTF"
+    trap - EXIT
+    exit 0
+  fi
   SWEEP_ID=curve-$(date +%Y%m%d-%H%M%S)${SWEEP_TAG:+-$SWEEP_TAG}
   mkdir -p "$RESULTS_DIR"
   curve_dir() { [ -f "$RESULTS_DIR/summary.csv" ] || return 0
@@ -850,11 +1056,17 @@ REL="$RELEASE_PREFIX-$PSHORT"
 [ "$FAMILY" != s3 ] && [ "$LAYOUT" = single ] && REL="$REL-single"
 FULL="$REL-elbencho"                     # chart fullname
 CTL="deploy/$FULL-ctl"
-RUN_ID="$(date +%Y%m%d-%H%M%S)"
+if [ "$PLAN" = 1 ]; then
+  RUN_ID="RUN_ID"
+else
+  RUN_ID="$(date +%Y%m%d-%H%M%S)"
+fi
 RUN_DIR="$RESULTS_DIR/$PROTO/$TEST-$TNAME/$RUN_ID"
 REMOTE_DIR="/tmp/eb/$RUN_ID"
-mkdir -p "$RUN_DIR"
-: > "$RUN_DIR/console.log"
+if [ "$PLAN" != 1 ]; then
+  mkdir -p "$RUN_DIR"
+  : > "$RUN_DIR/console.log"
+fi
 K="kubectl -n $NAMESPACE"
 # Git Bash (Windows) rewrites arguments that look like POSIX paths ("/data" -> "C:/Program Files/Git/data") before it
 # starts kubectl.exe, which breaks "kubectl exec ... /data". $K never gets a local path, so conversion is off for it
@@ -881,9 +1093,12 @@ resolve_auto() {
     return 0
   fi
   local sel=() nodes count
+  command -v kubectl >/dev/null || die "PODS=auto / CPU=auto need kubectl (kubectl get nodes) - set PODS and CPU by hand"
   [ -n "$NODE_SELECTOR" ] && sel=(-l "$NODE_SELECTOR")
+  local rtmo=()
+  if [ "${PLAN:-0}" = 1 ]; then rtmo=(--request-timeout=15s); fi
   # name, unschedulable, taint effects, allocatable cpu, Ready
-  nodes=$(kubectl get nodes ${sel[@]+"${sel[@]}"} --no-headers -o 'custom-columns=N:.metadata.name,U:.spec.unschedulable,T:.spec.taints[*].effect,C:.status.allocatable.cpu,R:.status.conditions[?(@.type=="Ready")].status') \
+  nodes=$(kubectl get nodes ${rtmo[@]+"${rtmo[@]}"} ${sel[@]+"${sel[@]}"} --no-headers -o 'custom-columns=N:.metadata.name,U:.spec.unschedulable,T:.spec.taints[*].effect,C:.status.allocatable.cpu,R:.status.conditions[?(@.type=="Ready")].status') \
     || die "PODS=auto / CPU=auto need permission to list nodes (kubectl get nodes) - set PODS and CPU by hand"
   nodes=$(printf '%s\n' "$nodes" | awk -v tol="$TOLERATE_ALL" '$2!="true" && $5=="True" && (tol==1 || $3 !~ /NoSchedule|NoExecute/) { print $1, $4 }')
   count=$(printf '%s\n' "$nodes" | grep -c . || true)
@@ -905,7 +1120,7 @@ resolve_auto() {
   if [ "$CPU" = auto ]; then
     local used milli
     # node, namespace, release, cpu requests of the containers; finished pods do not count
-    used=$(kubectl get pods -A --no-headers --field-selector=status.phase!=Succeeded,status.phase!=Failed \
+    used=$(kubectl get pods -A ${rtmo[@]+"${rtmo[@]}"} --no-headers --field-selector=status.phase!=Succeeded,status.phase!=Failed \
              -o 'custom-columns=N:.spec.nodeName,NS:.metadata.namespace,I:.metadata.labels.app\.kubernetes\.io/instance,C:.spec.containers[*].resources.requests.cpu' 2>/dev/null) \
       || { used=""; warn "CPU=auto: cannot list the pods of all namespaces - using the allocatable CPU of the nodes (other workloads are not subtracted)"; }
     milli=$(printf '%s\n' "$used" | awk -v nodes="$nodes" -v ns="$NAMESPACE" -v rel="$REL" -v share="$CPU_SHARE" -v ppn="$per_node" '
@@ -1033,12 +1248,14 @@ PARAM_KEYS=(
   REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT SKEW_MAX_PCT LIVE_INT WRITE_MODE
   NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS
 )
-{
-  echo "# $PROTO $TEST-$TNAME  ($RUN_ID)"
-  for v in "${PARAM_KEYS[@]}"; do
-    if [ -n "${!v:-}" ]; then printf '%s=%q\n' "$v" "${!v}"; fi
-  done
-} > "$RUN_DIR/params.env"
+if [ "$PLAN" != 1 ]; then
+  {
+    echo "# $PROTO $TEST-$TNAME  ($RUN_ID)"
+    for v in "${PARAM_KEYS[@]}"; do
+      if [ -n "${!v:-}" ]; then printf '%s=%q\n' "$v" "${!v}"; fi
+    done
+  } > "$RUN_DIR/params.env"
+fi
 
 # ------------------------------------------------------------ helm values ----
 VALUES="$RUN_DIR/values.yaml"
@@ -1197,24 +1414,48 @@ check_hosts() {
 # otherwise the release and its volumes are removed and created again (the dataset is then prepared again).
 pvc_reconcile() {
   [ "$FAMILY" != s3 ] && [ "$PROTO" != nfs ] || return 0
-  local cur sc
-  if [ "$LAYOUT" = multi ]; then
-    cur=$($K get "statefulset/$FULL" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}' 2>/dev/null || true)
-    sc=$($K get "statefulset/$FULL" -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}' 2>/dev/null || true)
-  else
-    cur=$($K get "pvc/$FULL" -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || true)
-    sc=$($K get "pvc/$FULL" -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)
+  if [ "${PLAN:-0}" = 1 ] && ! command -v kubectl >/dev/null 2>&1; then
+    PLAN_PVC_NOTE="kubectl unavailable; not checked"
+    return 0
   fi
-  [ -n "$cur" ] || return 0
+  local cur sc tmo=()
+  if [ "${PLAN:-0}" = 1 ]; then tmo=(--request-timeout=10s); fi
+  if [ "$LAYOUT" = multi ]; then
+    cur=$($K get "statefulset/$FULL" ${tmo[@]+"${tmo[@]}"} -o jsonpath='{.spec.volumeClaimTemplates[0].spec.resources.requests.storage}' 2>/dev/null || true)
+    sc=$($K get "statefulset/$FULL" ${tmo[@]+"${tmo[@]}"} -o jsonpath='{.spec.volumeClaimTemplates[0].spec.storageClassName}' 2>/dev/null || true)
+  else
+    cur=$($K get "pvc/$FULL" ${tmo[@]+"${tmo[@]}"} -o jsonpath='{.spec.resources.requests.storage}' 2>/dev/null || true)
+    sc=$($K get "pvc/$FULL" ${tmo[@]+"${tmo[@]}"} -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)
+  fi
+  if [ -z "$cur" ]; then
+    if [ "${PLAN:-0}" = 1 ]; then
+      PLAN_PVC_NOTE="new (no existing $([ "$LAYOUT" = multi ] && echo StatefulSet || echo PVC))"
+    fi
+    return 0
+  fi
   if [ "$sc" = "$STORAGE_CLASS" ] && [ "$(to_bytes "$cur")" -ge "$(to_bytes "$PVC_SIZE")" ]; then
-    [ "$(to_bytes "$cur")" = "$(to_bytes "$PVC_SIZE")" ] || log "reusing the existing volumes of $cur (>= $PVC_SIZE)"
+    if [ "${PLAN:-0}" = 1 ]; then
+      if [ "$(to_bytes "$cur")" = "$(to_bytes "$PVC_SIZE")" ]; then
+        PLAN_PVC_NOTE="reuse existing $cur on '$sc'"
+      else
+        PLAN_PVC_NOTE="reuse existing $cur on '$sc' (>= $PVC_SIZE)"
+      fi
+    else
+      [ "$(to_bytes "$cur")" = "$(to_bytes "$PVC_SIZE")" ] || log "reusing the existing volumes of $cur (>= $PVC_SIZE)"
+    fi
     PVC_SIZE=$cur; return 0
+  fi
+  if [ "${PLAN:-0}" = 1 ]; then
+    PLAN_PVC_NOTE="WOULD RECREATE ($cur on '$sc' -> $PVC_SIZE on '$STORAGE_CLASS'; would remove $REL and its volumes)"
+    PLAN_PVC_RECREATE=1
+    return 0
   fi
   warn "the volumes change ($cur on '$sc' -> $PVC_SIZE on '$STORAGE_CLASS'): removing $REL and its volumes; the dataset is prepared again"
   "$BENCH_DIR/cleanup.sh" "$PROTO" "RELEASES=$REL" "NAMESPACE=$NAMESPACE" >/dev/null
 }
 
 deploy() {
+  if [ "${PLAN:-0}" = 1 ]; then die "internal error: deploy called during PLAN=1"; fi
   kubectl get namespace "$NAMESPACE" >/dev/null 2>&1 || kubectl create namespace "$NAMESPACE" >/dev/null
   pvc_reconcile
   if declare -F profile_predeploy >/dev/null; then profile_predeploy; fi
@@ -1240,7 +1481,10 @@ deploy() {
 }
 
 # ------------------------------------------------------- remote execution ---
-ctl() { $K exec -i "$CTL" -- bash -c "$1"; }
+ctl() {
+  if [ "${PLAN:-0}" = 1 ]; then die "internal error: ctl called during PLAN=1"; fi
+  $K exec -i "$CTL" -- bash -c "$1"
+}
 
 S3_AUTH=""
 if [ "$FAMILY" = s3 ]; then
@@ -1338,6 +1582,7 @@ phase_args_has() {   # phase_args_has <read|write> <args...>
   return 1
 }
 run_cooldown() {   # run_cooldown <next-phase-name>
+  if [ "${PLAN:-0}" = 1 ]; then die "internal error: run_cooldown called during PLAN=1"; fi
   local next=$1 prev=${LAST_PHASE_NAME:-write} elapsed=0 status=sleep
   [ "$COOLDOWN" -gt 0 ] || return 0
   if [ -z "$COOLDOWN_CMD" ]; then
@@ -1378,6 +1623,47 @@ eb() {
   shift 3
   if phase_args_has read "$@"; then is_rd=1; fi
   if phase_args_has write "$@"; then is_wr=1; fi
+  if [ "${PLAN:-0}" = 1 ]; then
+    local bucket
+    bucket=$([ "$measured" = 1 ] && echo meas || echo prep)
+    if [ "$is_rd" = 1 ] && [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ]; then
+      local cmin=$COOLDOWN cnote="wait ${COOLDOWN}s after '${LAST_PHASE_NAME:-write}' before '$name'"
+      local clab="${COOLDOWN}s" cbkt=meas
+      if [ "${LAST_PHASE_NAME:-}" = prepare ] || [[ ${LAST_PHASE_NAME:-} == precond* ]]; then cbkt=prep; fi
+      if [ -n "$COOLDOWN_CMD" ]; then cmin=0; clab="up to ${COOLDOWN}s"; cnote="poll COOLDOWN_CMD after '${LAST_PHASE_NAME:-write}' before '$name' (timeout ${COOLDOWN}s)"; fi
+      plan_record_step cooldown cooldown "$cmin" "$COOLDOWN" "$clab" "$cnote" "$cbkt"
+      LAST_PHASE_WROTE=0
+    fi
+    if [ "$measured" = 1 ] && [ "$WARMUP" -gt 0 ] && [[ " $* " == *" --timelimit "* && " $* " == *" --infloop "* ]]; then
+      local x skip=0 wa=() wshown
+      for x in "$@"; do
+        if [ "$skip" = 1 ]; then wa+=("$WARMUP"); skip=0; continue; fi
+        if [ "$x" = --timelimit ]; then skip=1; fi
+        wa+=("$x")
+      done
+      wshown=$(eb_show "$(eb_cmd "$name-warmup" 0 "$hv" "${wa[@]}") $EXTRA_ARGS")
+      plan_record_step "$name-warmup" warmup "$WARMUP" "$WARMUP" "${WARMUP}s" "$wshown" meas
+    fi
+    local tl loop dmin=0 dmax=0 dlabel kind
+    IFS='|' read -r tl loop <<< "$(plan_parse_timing "$@")"
+    if [ -n "$tl" ] && [ "$loop" = 1 ]; then
+      dmin=$tl; dmax=$tl; dlabel="${tl}s"
+    elif [ -n "$tl" ]; then
+      dmin=0; dmax=$tl; dlabel="up to ${tl}s"
+    else
+      dlabel="untimed"
+      plan_add_untimed "$bucket" "$name"
+    fi
+    kind=$([ "$measured" = 1 ] && echo measured || echo unmeasured)
+    cmd=$(eb_cmd "$name" "$measured" "$hv" "$@")
+    plan_record_step "$name" "$kind" "$dmin" "$dmax" "$dlabel" "$(eb_show "$cmd")" "$bucket"
+    if [ "$is_wr" = 1 ]; then
+      LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$name
+    elif [ "$is_rd" = 1 ]; then
+      LAST_PHASE_WROTE=0; LAST_PHASE_NAME=$name
+    fi
+    return 0
+  fi
   if [ "$is_rd" = 1 ] && [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ]; then
     run_cooldown "$name"
     LAST_PHASE_WROTE=0
@@ -1430,6 +1716,41 @@ PAIR_RUN='both $(( $(date +%s) + DELAY )); st=$?; cat "$la" "$lb"; late && st=75
 eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd phase names)
   local na=$1 a=$2 nb=$3 b=$4 delay=$START_DELAY pre out setup what=connect try rc=0
   a=${a//\\\$S/\$S}; b=${b//\\\$S/\$S}   # let the remote shell expand the common start time
+  if [ "${PLAN:-0}" = 1 ]; then
+    local sa sb
+    sa=$(eb_show "$a"); sb=$(eb_show "$b")
+    if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [[ " $a $b " == *" -r "* || " $a $b " == *" --read "* || " $a $b " == *" --rwmixpct "* ]]; then
+      local cmin=$COOLDOWN clab="${COOLDOWN}s" cbkt=meas cnote="wait ${COOLDOWN}s after '${LAST_PHASE_NAME:-write}' before '$na'"
+      if [ "${LAST_PHASE_NAME:-}" = prepare ] || [[ ${LAST_PHASE_NAME:-} == precond* ]]; then cbkt=prep; fi
+      if [ -n "$COOLDOWN_CMD" ]; then cmin=0; clab="up to ${COOLDOWN}s"; cnote="poll COOLDOWN_CMD after '${LAST_PHASE_NAME:-write}' before '$na' (timeout ${COOLDOWN}s)"; fi
+      plan_record_step cooldown cooldown "$cmin" "$COOLDOWN" "$clab" "$cnote" "$cbkt"
+      LAST_PHASE_WROTE=0
+    fi
+    if [ "$WARMUP" -gt 0 ] && [[ $a == *" --timelimit "* ]]; then
+      local wa wb
+      wa=$(printf '%s' "$sa" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/")
+      wb=$(printf '%s' "$sb" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/")
+      plan_record_pair "$na-warmup" "$wa" "$nb-warmup" "$wb" warmup "$WARMUP" "$WARMUP" "${WARMUP}s" meas
+    fi
+    local tla loopa tlb loopb dmin=0 dmax=0 dlabel
+    IFS='|' read -r tla loopa <<< "$(plan_parse_timing "$a")"
+    IFS='|' read -r tlb loopb <<< "$(plan_parse_timing "$b")"
+    if [ -n "$tla" ] && [ "$loopa" = 1 ]; then
+      dmin=$tla; dmax=$tla
+      if [ -n "$tlb" ] && [ "$tlb" -gt "$dmax" ]; then dmax=$tlb; if [ "$loopb" = 1 ]; then dmin=$tlb; fi; fi
+      dlabel=$([ "$dmin" = "$dmax" ] && echo "${dmin}s" || echo "${dmin}s..${dmax}s")
+    elif [ -n "$tla" ]; then
+      dmin=0; dmax=$tla; dlabel="up to ${tla}s"
+    else
+      dlabel="untimed"
+      plan_add_untimed meas "$na+$nb"
+    fi
+    plan_record_pair "$na" "$sa" "$nb" "$sb" measured "$dmin" "$dmax" "$dlabel" meas
+    if [[ " $a $b " == *" -w "* || " $a $b " == *" --write "* ]]; then
+      LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$nb
+    fi
+    return 0
+  fi
   if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [[ " $a $b " == *" -r "* || " $a $b " == *" --read "* || " $a $b " == *" --rwmixpct "* ]]; then
     run_cooldown "$na"
     LAST_PHASE_WROTE=0
@@ -1628,6 +1949,7 @@ cpu_end() {
 # DETACH=1: the script runs detached (setsid/nohup) and its output is polled, so a dropped
 # kubectl connection (VPN, SSH, laptop sleep) does not stop the benchmark - we just reconnect.
 ctl_run() {
+  if [ "${PLAN:-0}" = 1 ]; then die "internal error: ctl_run called during PLAN=1"; fi
   if [ "$DETACH" != 1 ]; then ctl "mkdir -p $REMOTE_DIR && $1"; return; fi
   # unique id per call (ctl_run usually runs in a "| tee" subshell, so no shared counter)
   local d=$REMOTE_DIR id="job-$(date +%s)-$RANDOM$RANDOM" off=0 size rc meta down=0 lost=0
@@ -1663,11 +1985,43 @@ fetch() { # copy result files of this run from the controller
 }
 
 # ------------------------------------------------------- dataset markers ----
-ds_get() { $K get "statefulset/$FULL" -o go-template="{{index .metadata.annotations \"elbencho-bench/$1\"}}" 2>/dev/null | sed 's/<no value>//'; }
+ds_get() {
+  if [ "${PLAN:-0}" = 1 ]; then
+    if [ -n "${PLAN_SEEN_PREP:-}" ] && [ -f "$PLAN_SEEN_PREP" ]; then
+      local sim
+      sim=$(awk -F'|' -v r="$REL" -v k="$1" '$1 == r && $2 == k { v = $3; found = 1 } END { if (found) print v }' "$PLAN_SEEN_PREP")
+      if [ -n "$sim" ]; then printf '%s\n' "$sim"; return 0; fi
+    fi
+    if [ "${PLAN_PVC_RECREATE:-0}" = 1 ]; then return 0; fi
+    command -v kubectl >/dev/null 2>&1 || return 0
+    local out
+    out=$($K get "statefulset/$FULL" --request-timeout=10s -o go-template="{{index .metadata.annotations \"elbencho-bench/$1\"}}" 2>/dev/null || true)
+    printf '%s\n' "$out" | sed 's/<no value>//'
+    return 0
+  fi
+  $K get "statefulset/$FULL" -o go-template="{{index .metadata.annotations \"elbencho-bench/$1\"}}" 2>/dev/null | sed 's/<no value>//'
+}
 # The data content (BLOCKVARPCT: compressible / dedupable) is part of every dataset: a second marker per kind
 # ("<kind>-content") records it, so that changing BLOCKVARPCT writes the dataset again.
-ds_set() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" "elbencho-bench/$1-content=bvp${BLOCKVARPCT:-100}" >/dev/null; }
-ds_set_extra() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" >/dev/null; }
+ds_set() {
+  if [ "${PLAN:-0}" = 1 ]; then
+    if [ -n "${PLAN_SEEN_PREP:-}" ]; then
+      printf '%s|%s|%s\n' "$REL" "$1" "$2" >> "$PLAN_SEEN_PREP"
+      printf '%s|%s-content|bvp%s\n' "$REL" "$1" "${BLOCKVARPCT:-100}" >> "$PLAN_SEEN_PREP"
+    fi
+    return 0
+  fi
+  $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" "elbencho-bench/$1-content=bvp${BLOCKVARPCT:-100}" >/dev/null
+}
+ds_set_extra() {
+  if [ "${PLAN:-0}" = 1 ]; then
+    if [ -n "${PLAN_SEEN_PREP:-}" ]; then
+      printf '%s|%s|%s\n' "$REL" "$1" "$2" >> "$PLAN_SEEN_PREP"
+    fi
+    return 0
+  fi
+  $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" >/dev/null
+}
 ds_content_ok() { [ "$(ds_get "$1-content")" = "bvp${BLOCKVARPCT:-100}" ] || { [ -z "$(ds_get "$1-content")" ] && [ "${BLOCKVARPCT:-100}" = 100 ]; }; }
 # Evenly spaced pod indices 0..total-1 (at most max), always including 0 and total-1 when total > 1.
 sample_pod_indices() {
@@ -1798,6 +2152,29 @@ run_precond() {
   if [ "${1:-}" = "--" ]; then shift; fi
   if [ "$FAMILY" = file ]; then tr_args=(--trunctosize); fi
   PRECOND_STATE=""
+  if [ "${PLAN:-0}" = 1 ]; then
+    if [ "$PRECOND" = seq2x ]; then
+      eb precond-seq1 0 ELBENCHO_HOSTS -w ${tr_args[@]+"${tr_args[@]}"} -t "$PREP_THREADS" -b 128k --direct "$@"
+      eb precond-seq2 0 ELBENCHO_HOSTS -w ${tr_args[@]+"${tr_args[@]}"} -t "$PREP_THREADS" -b 128k --direct "$@"
+      PRECOND_STATE="seq2x"
+    elif [ "$PRECOND" = steady ]; then
+      if [ "$base_valid" != 1 ]; then
+        eb prepare 0 ELBENCHO_HOSTS -w ${tr_args[@]+"${tr_args[@]}"} -t "$PREP_THREADS" -b 1m --direct "$@"
+      fi
+      local pt=${USER_THREADS:-16} pq=${USER_IODEPTH:-16}
+      if [ "${AIO_EMULATE:-0}" = 1 ]; then aio_emulate pt pq; fi
+      eb precond-r1 0 ELBENCHO_HOSTS -w --rand -b "$PRECOND_BS" -t "$pt" --iodepth "$pq" --direct --timelimit "$PRECOND_ROUND_S" --infloop "$@"
+      if [ "$PRECOND_MAX_ROUNDS" -gt 1 ]; then
+        local min_r=5
+        if [ "$PRECOND_MAX_ROUNDS" -lt 5 ]; then min_r=$PRECOND_MAX_ROUNDS; fi
+        PLAN_PREP_MIN=$(( PLAN_PREP_MIN + (min_r - 1) * PRECOND_ROUND_S ))
+        PLAN_PREP_MAX=$(( PLAN_PREP_MAX + (PRECOND_MAX_ROUNDS - 1) * PRECOND_ROUND_S ))
+        plan_note "... plus $((min_r - 1))..$((PRECOND_MAX_ROUNDS - 1)) more random-write round(s) of ${PRECOND_ROUND_S}s each (total ${min_r}..${PRECOND_MAX_ROUNDS} rounds; stops early on SNIA SSS PTS steady state)"
+      fi
+      PRECOND_STATE="steady,bs=$PRECOND_BS"
+    fi
+    return 0
+  fi
   if [ "$PRECOND" = seq2x ]; then
     {
       echo "PRECOND: seq2x ($PROTO $TEST-$TNAME, $desc, 2 x sequential 128k writes)"
@@ -2033,6 +2410,7 @@ summarize() {
 }
 
 finish() {
+  if [ "${PLAN:-0}" = 1 ]; then die "internal error: finish called during PLAN=1"; fi
   fetch
   echo
   log "RESULTS  $PROTO / $TEST-$TNAME  (pods=$PODS layout=$LAYOUT)"
@@ -2089,7 +2467,9 @@ cache_check() {
   fi
 }
 cache_check
-echo "DATASET_BYTES=$DATASET_BYTES" >> "$RUN_DIR/params.env"
+if [ "$PLAN" != 1 ]; then
+  echo "DATASET_BYTES=$DATASET_BYTES" >> "$RUN_DIR/params.env"
+fi
 
 # ------------------------------------------------------- async IO preflight ---
 # elbencho uses Linux libaio for --iodepth > 1. Container runtimes can block its syscalls with a
@@ -2138,6 +2518,10 @@ aio_preflight() {
   fi
 }
 
+if [ "$PLAN" = 1 ]; then
+  plan_run_single
+  exit 0
+fi
 deploy
 if [ "$TEST" = deploy ]; then
   case "$FAMILY" in
@@ -2177,6 +2561,7 @@ jstr() {
 }
 
 write_env_json() {
+  if [ "${PLAN:-0}" = 1 ]; then die "internal error: write_env_json called during PLAN=1"; fi
   local tmp="$RUN_DIR/env.json.tmp" out="$RUN_DIR/env.json"
   local ts git_sha kver_out cli_ver srv_ver eb_ver img sc_name
   local pod_map nodes_raw uniq_nodes sc_raw pvc_raw pv_raw

@@ -14,7 +14,7 @@ S3=0; [ "$FAMILY" = s3 ] && S3=1
 if [ $S3 = 1 ]; then AI_BUCKET="$BUCKET_PREFIX-ai"; BASE="$AI_BUCKET"; else BASE=/data; fi
 
 # Create directories on the shared volume (any daemon pod sees the same volume)
-pod_mkdir() { [ $S3 = 1 ] || $K exec "$FULL-0" -c elbencho -- mkdir -p "$@"; }
+pod_mkdir() { if [ "${PLAN:-0}" = 1 ] || [ "$S3" = 1 ]; then return 0; fi; $K exec "$FULL-0" -c elbencho -- mkdir -p "$@"; }
 
 ai_mkbucket() { [ $S3 = 1 ] || return 0; eb mkbucket 0 ELBENCHO_HOSTS -d -t 1 "$AI_BUCKET"; }   # idempotent
 
@@ -55,21 +55,32 @@ train_test() {
   local tree=$REMOTE_DIR/train-tree.txt mix=${TRAIN_SIZE_MIX:-$sz:1}
   local ddir=$((TRAIN_SAMPLES / 1000 + 1))
   # treefile: optional dir lines (filesystems) + one line per sample with a size drawn from the mix
-  ctl "mkdir -p $REMOTE_DIR && echo '$mix' | tr ',' '\n' | awk -v n=$TRAIN_SAMPLES -v nd=$ddir -v s3=$S3 '
-    function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;else if(u==\"g\")v*=1073741824;return int(v)}
-    { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
-    END { srand(7); if (!s3) { print \"d ai\"; print \"d ai/train\"; for(d=0;d<nd;d++) printf \"d ai/train/d%d\\n\", d }
-          for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break }
-            printf \"f %d %s/d%d/s%d\\n\", s[j], (s3?\"train\":\"ai/train\"), i%nd, i } }' > $tree"
   local common=(--treefile "$tree")
   [ $S3 = 0 ] && [ "$TRAIN_DIRECT" = 1 ] && common+=(--direct --treeroundup 4096)
-  local total; total=$(ctl "awk '\$1==\"f\"{s+=\$2} END{print s}' $tree")
+  local total
+  if [ "${PLAN:-0}" = 1 ]; then
+    total=$(dataset_bytes)
+    plan_note "generate treefile $tree ($TRAIN_SAMPLES samples, ~$(hr "$total")) in controller pod"
+  else
+    ctl "mkdir -p $REMOTE_DIR && echo '$mix' | tr ',' '\n' | awk -v n=$TRAIN_SAMPLES -v nd=$ddir -v s3=$S3 '
+      function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;else if(u==\"g\")v*=1073741824;return int(v)}
+      { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
+      END { srand(7); if (!s3) { print \"d ai\"; print \"d ai/train\"; for(d=0;d<nd;d++) printf \"d ai/train/d%d\\n\", d }
+            for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break }
+              printf \"f %d %s/d%d/s%d\\n\", s[j], (s3?\"train\":\"ai/train\"), i%nd, i } }' > $tree"
+    total=$(ctl "awk '\$1==\"f\"{s+=\$2} END{print s}' $tree")
+  fi
   log "training dataset: $TRAIN_SAMPLES samples ($TRAIN_PRESET, ${TRAIN_SIZE_MIX:-$TRAIN_SAMPLE_SIZE}), $(hr "$total") total"
 
   ai_mkbucket
   local sig="tree=$TRAIN_PRESET,$mix,n=$TRAIN_SAMPLES,direct=$TRAIN_DIRECT" do_prep=0
   if need_prepare ai-train "$sig"; then
     do_prep=1
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-train: marker missing/changed or PREPARE=always)"; fi
+  elif [ "${PLAN:-0}" = 1 ]; then
+    if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-train: PREPARE=never)"
+    elif plan_marker_is_simulated ai-train; then plan_add_prep_note "no (ai-train: prepared earlier in this plan)"
+    else plan_add_prep_note "no (ai-train: marker matches; samples not exec-verified in PLAN=1)"; fi
   elif [ "$PREPARE" != never ]; then
     local fl sz1 p1 sz2 p2
     fl=$(ctl "awk '\$1==\"f\"{if(!a){a=\$2 \" \" \$3} b=\$2 \" \" \$3} END{if(a) print a \" \" b}' $tree" </dev/null 2>/dev/null | tr -d '\r' || true)
@@ -169,6 +180,11 @@ inference_test() {
       local do_prep=0 msg
       if need_prepare ai-model "$MODEL_SIZE/$MODEL_SHARDS"; then
         do_prep=1
+        if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-model: marker missing/changed or PREPARE=always)"; fi
+      elif [ "${PLAN:-0}" = 1 ]; then
+        if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-model: PREPARE=never)"
+        elif plan_marker_is_simulated ai-model; then plan_add_prep_note "no (ai-model: prepared earlier in this plan)"
+        else plan_add_prep_note "no (ai-model: marker matches; shards not exec-verified in PLAN=1)"; fi
       elif [ "$PREPARE" != never ]; then
         if [ "$S3" = 1 ]; then
           if ! s3_stat_paths "$AI_BUCKET/model/shard1" "$AI_BUCKET/model/shard$MODEL_SHARDS"; then
@@ -197,6 +213,11 @@ inference_test() {
         local do_prep=0
         if need_prepare ai-index "s3,$LOOKUP_OBJ_SIZE,$LOOKUP_OBJECTS,$LOOKUP_THREADS"; then
           do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-index: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-index: PREPARE=never)"
+          elif plan_marker_is_simulated ai-index; then plan_add_prep_note "no (ai-index: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-index: marker matches; objects not exec-verified in PLAN=1)"; fi
         elif [ "$PREPARE" != never ]; then
           local lr=$((LOOKUP_THREADS - 1)) lf=$((LOOKUP_OBJECTS - 1))
           if ! s3_stat_paths "$AI_BUCKET/index/r0/d0/r0-f0" "$AI_BUCKET/index/r${lr}/d0/r${lr}-f${lf}"; then
@@ -217,6 +238,11 @@ inference_test() {
         local do_prep=0 msg
         if need_prepare ai-index "file,$INDEX_SIZE"; then
           do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-index: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-index: PREPARE=never)"
+          elif plan_marker_is_simulated ai-index; then plan_add_prep_note "no (ai-index: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-index: marker matches; files not exec-verified in PLAN=1)"; fi
         elif [ "$PREPARE" != never ] && ! msg=$(verify_files_pod "$FULL-0" "/data/ai-index/idx1" "/data/ai-index/idx4" "$isz" "$isz" exact); then
           warn "AI index validation failed ($msg) - preparing again"; do_prep=1
         fi
@@ -233,6 +259,11 @@ inference_test() {
         local do_prep=0
         if need_prepare ai-kv "s3,$KV_BS,$KV_OBJECTS,$KV_THREADS,pods=$PODS"; then
           do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-kv: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-kv: PREPARE=never)"
+          elif plan_marker_is_simulated ai-kv; then plan_add_prep_note "no (ai-kv: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-kv: marker matches; objects not exec-verified in PLAN=1)"; fi
         elif [ "$PREPARE" != never ]; then
           local lr=$((PODS * KV_THREADS - 1)) lf=$((KV_OBJECTS - 1))
           if ! s3_stat_paths "$AI_BUCKET/kv/r0/d0/r0-f0" "$AI_BUCKET/kv/r${lr}/d0/r${lr}-f${lf}"; then
@@ -251,6 +282,11 @@ inference_test() {
         local do_prep=0 msg
         if need_prepare ai-kv "file,$KV_SIZE"; then
           do_prep=1
+          if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-kv: marker missing/changed or PREPARE=always)"; fi
+        elif [ "${PLAN:-0}" = 1 ]; then
+          if [ "$PREPARE" = never ]; then plan_add_prep_note "no (ai-kv: PREPARE=never)"
+          elif plan_marker_is_simulated ai-kv; then plan_add_prep_note "no (ai-kv: prepared earlier in this plan)"
+          else plan_add_prep_note "no (ai-kv: marker matches; files not exec-verified in PLAN=1)"; fi
         elif [ "$PREPARE" != never ] && ! msg=$(verify_files_pod "$FULL-0" "/data/ai-kv/kv1" "/data/ai-kv/kv8" "$ksz" "$ksz" exact); then
           warn "AI kvcache validation failed ($msg) - preparing again"; do_prep=1
         fi

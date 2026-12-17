@@ -29,7 +29,7 @@ set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 P=${1:?usage: compare.sh <raw-block|xfs|nfs|s3> TARGETS=\"a=<value> b=<value>\" [ITEMS=...] [KEY=VALUE ...]}; shift
 [ -f "$D/$P/profile.env" ] || { echo "unknown protocol '$P'" >&2; exit 1; }
-TARGETS=""; ITEMS="max:01 max:02 max:03 max:04"; COMPARE_VAR=""; ROUNDS=${ROUNDS:-1}; PROFILE=${PROFILE:-}; args=()
+TARGETS=""; ITEMS="max:01 max:02 max:03 max:04"; COMPARE_VAR=""; ROUNDS=${ROUNDS:-1}; PROFILE=${PROFILE:-}; PLAN=${PLAN:-0}; args=()
 for kv in "$@"; do
   case $kv in
     TARGETS=*) TARGETS=${kv#*=} ;;
@@ -37,11 +37,13 @@ for kv in "$@"; do
     COMPARE_VAR=*) COMPARE_VAR=${kv#*=} ;;
     ROUNDS=*) ROUNDS=${kv#*=} ;;
     PROFILE=*) PROFILE=${kv#*=}; args+=("$kv") ;;
+    PLAN=*) PLAN=${kv#*=} ;;
     ARGS_*=*) k=${kv%%=*}; printf -v "CMP_ARGS_${k#ARGS_}" '%s' "${kv#*=}" ;;
     *=*) args+=("$kv") ;;
     *) echo "arguments must be KEY=VALUE, got '$kv'" >&2; exit 1 ;;
   esac
 done
+case "$PLAN" in 0|1) ;; *) echo "PLAN must be 0 or 1, got '$PLAN'" >&2; exit 1 ;; esac
 BENCH_DIR=$D
 # shellcheck source=benchmarks/lib/profile.sh
 source "$D/lib/profile.sh"
@@ -70,6 +72,10 @@ for l in "${labels[@]}"; do
 done
 rel_of() { local r; r=$(printf 'cmp-%s' "$1" | tr 'A-Z' 'a-z'); echo "$r-$PS $r-$PS-single"; }
 scale_down() {   # all compare releases except the one of label $1
+  if [ "$PLAN" = 1 ]; then
+    echo "internal error: scale_down called during PLAN=1" >&2
+    exit 1
+  fi
   local l r
   for l in "${labels[@]}"; do
     [ "$l" = "${1:-}" ] && continue
@@ -78,6 +84,63 @@ scale_down() {   # all compare releases except the one of label $1
     done
   done
 }
+if [ "$PLAN" = 1 ]; then
+  # shellcheck source=benchmarks/lib/plan.sh
+  source "$D/lib/plan.sh"
+  _PLAN_CMP_TF=$(mktemp)
+  _PLAN_CMP_PREP=$(mktemp)
+  trap 'rm -f "${_PLAN_CMP_TF:-}" "${_PLAN_CMP_PREP:-}"' EXIT
+  export PLAN_SEEN_PREP="$_PLAN_CMP_PREP"
+  echo "=== COMPARE PLAN: $P ($COMPARE_VAR, targets: $TARGETS, rounds: $ROUNDS, items: $ITEMS${PROFILE:+, profile: $PROFILE}) ==="
+  plan_fail=0
+  for t in $TARGETS; do
+    l=${t%%=*}; v=${t#*=}
+    if [ "${#labels[@]}" -gt 1 ]; then
+      others=()
+      for ol in "${labels[@]}"; do
+        if [ "$ol" != "$l" ]; then others+=("$(rel_of "$ol")"); fi
+      done
+      echo
+      echo "[plan] before target '$l': would scale down releases (${others[*]}) to 0 replicas in namespace $NAMESPACE"
+    fi
+    # shellcheck disable=SC2206
+    xv="CMP_ARGS_$l"; ex=(${!xv:-})
+    for it in $ITEMS; do
+      tn=${it#max:}
+      echo
+      echo "================= PLAN: $l ($COMPARE_VAR=$v$([ "$ROUNDS" -gt 1 ] && echo ", round 1/$ROUNDS")): $([ "$it" = "$tn" ] && echo "test $tn" || echo "find-max on test $tn") ================="
+      common=(${args[@]+"${args[@]}"} "$COMPARE_VAR=$v" "RELEASE_PREFIX=$(printf 'cmp-%s' "$l" | tr 'A-Z' 'a-z')" "SWEEP_TEST=$tn" "RESULTS_DIR=$RESULTS_DIR")
+      run_args=(${common[@]+"${common[@]}"} ${ex[@]+"${ex[@]}"})
+      if [ "$it" = "$tn" ]; then
+        pods=auto; for kv in ${args[@]+"${args[@]}"}; do [[ $kv == PODS=* ]] && pods=${kv#PODS=}; done
+        one=(); for kv in ${run_args[@]+"${run_args[@]}"}; do [[ $kv == SWEEP_[A-Z]*=* && $kv != SWEEP_TAG=* && $kv != SWEEP_TEST=* ]] || one+=("$kv"); done
+        if ! env PLAN=1 PLAN_CHILD=1 PLAN_TIME_FILE="$_PLAN_CMP_TF" "$D/lib/run.sh" "$P" 12 ${one[@]+"${one[@]}"} "SWEEP_PODS=$pods"; then
+          plan_fail=$((plan_fail + 1))
+        fi
+      else
+        if ! env PLAN=1 PLAN_CHILD=1 PLAN_TIME_FILE="$_PLAN_CMP_TF" "$D/lib/run.sh" "$P" 17 ${run_args[@]+"${run_args[@]}"}; then
+          plan_fail=$((plan_fail + 1))
+        fi
+      fi
+    done
+  done
+  if [ "$ROUNDS" -gt 1 ]; then
+    echo
+    echo "... plus $((ROUNDS - 1)) more interleaved round(s) of the same targets and items (prepared datasets reused; PREPARE=always becomes PREPARE=auto)"
+  fi
+  echo "[plan] after comparison: would scale down all compare releases to 0 replicas in namespace $NAMESPACE"
+  IFS='|' read -r pmin pmax mmin mmax put mut <<< "$(plan_sum_file "$_PLAN_CMP_TF")"
+  tot_mmin=$(( ROUNDS * mmin )); tot_mmax=$(( ROUNDS * mmax ))
+  tut=$(plan_merge_csv "$put" "$mut")
+  echo
+  echo "Estimated compare total time: $(plan_fmt_est $((pmin + tot_mmin)) $((pmax + tot_mmax)) "$tut")"
+  echo "PLAN=1: plan only, nothing was run."
+  if [ "$plan_fail" -gt 0 ]; then
+    echo "FAILED plan for $plan_fail item(s)" >&2
+    exit 1
+  fi
+  exit 0
+fi
 ID=compare-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$RESULTS_DIR"; OUT="$RESULTS_DIR/$ID.tsv"; : > "$OUT"
 for round in $(seq 1 "$ROUNDS"); do

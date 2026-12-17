@@ -58,6 +58,7 @@ prepare() {
   # multi: every daemon has its own files, so the marker records how many daemons have them; fewer daemons
   # later find their files, more daemons need a new prepare. single: one shared set, the pod count is irrelevant.
   if [ "$PRECOND" = none ]; then
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "no (PRECOND=none)"; fi
     log "PRECOND=none: skipping dataset prepare (existing dataset files required)"
     return 0
   fi
@@ -66,11 +67,26 @@ prepare() {
   desc="$FILES x $FILE_SIZE per $([ "$LAYOUT" = multi ] && echo daemon || echo 'shared volume')"
   if [ "$PREPARE" = always ]; then
     do_prep=1
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (PREPARE=always; $desc, PRECOND=$PRECOND)"; fi
   elif [ "$PREPARE" = never ]; then
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "no (PREPARE=never)"; fi
     log "PREPARE=never: skipping dataset prepare ($sig)"
     return 0
   elif need_prepare_pods dataset "$sig"; then
     do_prep=1
+    if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (marker missing/changed for $sig, pods=$PODS; $desc, PRECOND=$PRECOND)"; fi
+  elif [ "${PLAN:-0}" = 1 ]; then
+    base_valid=1
+    if precond_marker_ok; then
+      if plan_marker_is_simulated dataset; then
+        plan_add_prep_note "no (prepared earlier in this plan: $sig)"
+      else
+        plan_add_prep_note "no (marker matches $sig$([ "$PROTO" = xfs ] && echo ", precond=${cur_pc:-fill}"); files not exec-verified in PLAN=1)"
+      fi
+    else
+      plan_add_prep_note "yes (base marker matches $sig, precond=${cur_pc:-fill}, requested PRECOND=$PRECOND)"
+      do_prep=1
+    fi
   elif ! verify_dataset_files; then
     warn "dataset validation failed ($DS_VERIFY_ERR) - preparing again"
     do_prep=1
@@ -112,8 +128,13 @@ run_test() {
              # because a second pass would be an overwrite. The read tests prepare the dataset again afterwards.
              log "WRITE_MODE=fresh: removing the dataset files, then writing them as new files (once, at most ${DURATION}s)"
              local i p n=$PODS pids=(); [ "$LAYOUT" = single ] && n=1   # single: one shared volume
-             for i in $(seq 0 $((n - 1))); do $K exec "$FULL-$i" -c elbencho -- sh -c 'rm -f /data/f[0-9]*' & pids+=($!); done
-             for p in "${pids[@]}"; do wait "$p" || die "WRITE_MODE=fresh: removing the old files failed - the write would overwrite them"; done
+             if [ "${PLAN:-0}" = 1 ]; then
+               plan_add_prep_note "yes (WRITE_MODE=fresh: removes /data/f[0-9]* on $n daemon(s) before writing)"
+               plan_note "fresh: would remove /data/f[0-9]* on $n daemon(s) before writing"
+             else
+               for i in $(seq 0 $((n - 1))); do $K exec "$FULL-$i" -c elbencho -- sh -c 'rm -f /data/f[0-9]*' & pids+=($!); done
+               for p in "${pids[@]}"; do wait "$p" || die "WRITE_MODE=fresh: removing the old files failed - the write would overwrite them"; done
+             fi
              ds_set dataset "fresh-$RUN_ID"
              eb "$TNAME" 1 ELBENCHO_HOSTS -w -b "$BS" "${io[@]}" --timelimit "$DURATION" "$PATHS"
            else
