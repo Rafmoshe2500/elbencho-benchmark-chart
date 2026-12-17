@@ -39,15 +39,15 @@ block_pvc_uids() {
 verify_dataset_block() {
   local saved cur mismatch want idx i p pids=() err="$RUN_DIR/.ds-verify-err"
   saved=$(ds_get dataset-pvc-uids | tr -d '\r')
-  if [ -z "$saved" ]; then
-    DS_VERIFY_ERR="no PVC UIDs recorded in dataset marker"
-    return 1
-  fi
   cur=$(block_pvc_uids)
   if [ -z "$cur" ]; then
     DS_VERIFY_ERR="could not read current PVC UIDs"
     return 1
   fi
+  # A marker written before the UID check existed has no UIDs: adopt the current ones (after the size check
+  # below) instead of re-preparing whole devices once after an upgrade.
+  DS_ADOPT_UIDS=""
+  if [ -z "$saved" ]; then DS_ADOPT_UIDS=$cur; saved=$cur; fi
   mismatch=$(awk -v saved="$saved" -v cur="$cur" -v layout="$LAYOUT" -v pods="$PODS" '
     BEGIN {
       ns = split(saved, sa, ",")
@@ -70,7 +70,8 @@ verify_dataset_block() {
     DS_VERIFY_ERR="$mismatch"
     return 1
   fi
-  want=$(to_bytes "${DEV_SIZE:-$PVC_SIZE}")
+  want=$(to_bytes "${DEV_SIZE:-${PVC_SIZE:-0}}" 2>/dev/null || echo 0)
+  [[ $want =~ ^[0-9]+$ ]] || want=0
   : > "$err"
   if [ "$LAYOUT" = single ]; then
     idx=0
@@ -129,6 +130,10 @@ prepare() {
     do_prep=1
   else
     base_valid=1
+    if [ -n "${DS_ADOPT_UIDS:-}" ]; then
+      log "dataset marker has no PVC UIDs yet (older run) - recording the current ones"
+      ds_set_extra dataset-pvc-uids "$DS_ADOPT_UIDS"
+    fi
     if precond_marker_ok; then
       log "device already preconditioned and verified ($sig, precond=${cur_pc:-fill}) - skipping (PREPARE=always to force)"
     else

@@ -1003,7 +1003,8 @@ random writes run several times faster than they can sustain once garbage collec
 | `steady` | Initial sequential fill (only if the dataset is not yet valid), then up to `PRECOND_MAX_ROUNDS` (25) random-write rounds of `PRECOND_ROUND_S` (60 s) at `PRECOND_BS` (4k) until SNIA SSS PTS steady state over the last 5 rounds |
 
 **SNIA SSS PTS steady-state criteria** (computed in `awk` over the last 5 rounds' IOPS):
-1. Every round in the 5-round window is within **±20 %** of the 5-round mean (`max_dev% <= 20`).
+1. **Max data excursion:** the highest minus the lowest round of the 5-round window is **≤ 20 %** of the 5-round
+   mean (`range% <= 20`). Note: max − min, not the distance of each round from the mean (that would allow 40 %).
 2. The least-squares linear-regression excursion across the 5-round window is **≤ 10 %** of the mean
    (`|slope × 4| / mean × 100 <= 10`).
 
@@ -1015,15 +1016,15 @@ continues:
 
 ```
 PRECOND: steady (raw-block 01-write-iops, 32m device per daemon, bs=4k, round_s=1, max_rounds=6, threads=1, iodepth=1)
-criteria: SNIA SSS PTS over last 5 rounds: max_dev% <= 20% of mean, slope% (|regression span across 5 rounds| / mean) <= 10%
-round   elapsed_s       IOPS      MiB/s        mean5  max_dev%    slope% status
+criteria: SNIA SSS PTS over last 5 rounds: range% (max - min) <= 20% of mean, slope% (|regression span across 5 rounds| / mean) <= 10%
+round   elapsed_s       IOPS      MiB/s        mean5    range%    slope% status
 1             2.0      34618      135.0            -         -         - need5
 2             2.0      23673       92.0            -         -         - need5
 3             2.0      35163      137.0            -         -         - need5
 4             2.0      26042      101.0            -         -         - need5
-5             2.0      32077      125.0      30314.6      21.9       3.6 no
-6             2.0      18223       71.0      27035.6      32.6      20.7 no
-verdict: steady state NOT reached after 6 round(s) (last mean5=27035.6, max_dev=32.6%, slope=20.7%)
+5             2.0      32077      125.0      30314.6      37.9       3.6 no
+6             2.0      18223       71.0      27035.6      62.7      20.7 no
+verdict: steady state NOT reached after 6 round(s) (last mean5=27035.6, range=62.7%, slope=20.7%)
 ```
 
 **5. Cooldown (`COOLDOWN`, `COOLDOWN_CMD`).** Storage arrays absorb writes in volatile/battery-backed caches

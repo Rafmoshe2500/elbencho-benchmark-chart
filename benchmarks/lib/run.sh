@@ -1747,8 +1747,9 @@ precond_marker_ok() {   # returns 0 if recorded dataset-precond satisfies reques
 }
 
 # SNIA SSS PTS steady-state check over the last 5 rounds (space-separated IOPS):
-#   every round within +/-20% of the window mean, AND |least-squares regression excursion across window| <= 10% of mean.
-# Output: "mean5 max_dev_pct slope_pct need5|no|steady"
+#   max data excursion (max - min of the 5 rounds) <= 20% of the window mean, AND the excursion of the
+#   least-squares line across the window (|slope| x 4 rounds) <= 10% of the mean.
+# Output: "mean5 range_pct slope_pct need5|no|steady"
 snia_steady_check() {
   awk -v vals="$1" '
     BEGIN {
@@ -1758,14 +1759,13 @@ snia_steady_check() {
       for (i = 1; i <= 5; i++) { y[i] = a[n - 5 + i] + 0; sum += y[i] }
       mean = sum / 5
       if (mean <= 0) { printf "%.1f - - no\n", mean; exit }
-      md = 0; sxy = 0; sxx = 0   # x = 1..5, xbar = 3
+      lo = y[1]; hi = y[1]; sxy = 0; sxx = 0   # x = 1..5, xbar = 3
       for (i = 1; i <= 5; i++) {
-        d = y[i] - mean; if (d < 0) d = -d
-        if (d > md) md = d
+        if (y[i] < lo) lo = y[i]; if (y[i] > hi) hi = y[i]
         dx = i - 3; sxy += dx * (y[i] - mean); sxx += dx * dx
       }
       span = (sxy / sxx) * 4; if (span < 0) span = -span
-      md_pct = 100 * md / mean
+      md_pct = 100 * (hi - lo) / mean   # SNIA: max - min, not the distance from the mean
       sl_pct = 100 * span / mean
       st = (md_pct <= 20 && sl_pct <= 10) ? "steady" : "no"
       printf "%.1f %.1f %.1f %s\n", mean, md_pct, sl_pct, st
@@ -1829,9 +1829,9 @@ run_precond() {
     log "preconditioning (steady): up to $PRECOND_MAX_ROUNDS random-write rounds of ${PRECOND_ROUND_S}s (bs=$PRECOND_BS, threads=$pt, iodepth=$pq per pod)"
     {
       echo "PRECOND: steady ($PROTO $TEST-$TNAME, $desc, bs=$PRECOND_BS, round_s=$PRECOND_ROUND_S, max_rounds=$PRECOND_MAX_ROUNDS, threads=$pt, iodepth=$pq)"
-      echo "criteria: SNIA SSS PTS over last 5 rounds: max_dev% <= 20% of mean, slope% (|regression span across 5 rounds| / mean) <= 10%"
+      echo "criteria: SNIA SSS PTS over last 5 rounds: range% (max - min) <= 20% of mean, slope% (|regression span across 5 rounds| / mean) <= 10%"
       echo "started_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-      printf '%-6s %10s %10s %10s %12s %9s %9s %s\n' round elapsed_s IOPS MiB/s mean5 "max_dev%" "slope%" status
+      printf '%-6s %10s %10s %10s %12s %9s %9s %s\n' round elapsed_s IOPS MiB/s mean5 "range%" "slope%" status
     } > "$pfile"
     local r history="" reached=0 stats io mb el chk mean5="-" md="-" sl="-" st="-"
     for r in $(seq 1 "$PRECOND_MAX_ROUNDS"); do
@@ -1847,7 +1847,7 @@ run_precond() {
       chk=$(snia_steady_check "$history")
       read -r mean5 md sl st <<< "$chk"
       printf '%-6d %10s %10d %10s %12s %9s %9s %s\n' "$r" "${el:-0.0}" "$io" "${mb:-0.0}" "$mean5" "$md" "$sl" "$st" >> "$pfile"
-      log "precond round $r/$PRECOND_MAX_ROUNDS: ${io} IOPS, ${mb:-0.0} MiB/s (mean5=$mean5, max_dev=${md}%, slope=${sl}%, status=$st)"
+      log "precond round $r/$PRECOND_MAX_ROUNDS: ${io} IOPS, ${mb:-0.0} MiB/s (mean5=$mean5, range=${md}%, slope=${sl}%, status=$st)"
       if [ "$st" = steady ]; then
         reached=1
         break
@@ -1855,14 +1855,14 @@ run_precond() {
     done
     if [ "$reached" = 1 ]; then
       {
-        echo "verdict: steady state reached at round $r of $PRECOND_MAX_ROUNDS (mean5=$mean5 IOPS, max_dev=${md}%, slope=${sl}%)"
+        echo "verdict: steady state reached at round $r of $PRECOND_MAX_ROUNDS (mean5=$mean5 IOPS, range=${md}%, slope=${sl}%)"
         echo "finished_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
       } >> "$pfile"
-      log "PRECOND=steady: reached SNIA steady state at round $r/$PRECOND_MAX_ROUNDS (mean5=$mean5 IOPS, max_dev=${md}%, slope=${sl}%)"
+      log "PRECOND=steady: reached SNIA steady state at round $r/$PRECOND_MAX_ROUNDS (mean5=$mean5 IOPS, range=${md}%, slope=${sl}%)"
       PRECOND_STATE="steady,bs=$PRECOND_BS"
     else
       {
-        echo "verdict: steady state NOT reached after $PRECOND_MAX_ROUNDS round(s) (last mean5=$mean5, max_dev=${md}%, slope=${sl}%)"
+        echo "verdict: steady state NOT reached after $PRECOND_MAX_ROUNDS round(s) (last mean5=$mean5, range=${md}%, slope=${sl}%)"
         echo "finished_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
       } >> "$pfile"
       warn "PRECOND=steady: steady state NOT reached after $PRECOND_MAX_ROUNDS round(s) (see $pfile)"
@@ -2185,7 +2185,7 @@ write_env_json() {
     git_sha=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null | tr -d '\r' || echo unknown)
     if [ -z "$git_sha" ]; then git_sha=unknown; fi
   fi
-  kver_out=$(kubectl version 2>/dev/null | tr -d '\r' || true)
+  kver_out=$(kubectl version --request-timeout=10s 2>/dev/null | tr -d '\r' || true)
   cli_ver=$(printf '%s\n' "$kver_out" | awk '/^Client Version:/{sub(/^Client Version: */,""); print; exit}' || true)
   srv_ver=$(printf '%s\n' "$kver_out" | awk '/^Server Version:/{sub(/^Server Version: */,""); print; exit}' || true)
   : "${cli_ver:=unknown}"; : "${srv_ver:=unknown}"
@@ -2202,19 +2202,19 @@ write_env_json() {
 
   nodes_raw=""
   if [ -n "$uniq_nodes" ]; then
-    nodes_raw=$({ kubectl get nodes -o 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.kernelVersion}{"\t"}{.status.nodeInfo.osImage}{"\t"}{.status.capacity.cpu}{"\t"}{.status.capacity.memory}{"\n"}{end}' 2>/dev/null | tr -d '\r' \
+    nodes_raw=$({ kubectl get nodes --request-timeout=15s -o 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.kernelVersion}{"\t"}{.status.nodeInfo.osImage}{"\t"}{.status.capacity.cpu}{"\t"}{.status.capacity.memory}{"\n"}{end}' 2>/dev/null | tr -d '\r' \
       | awk -F'\t' -v want="$uniq_nodes" 'BEGIN { n = split(want, a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") w[a[i]] = 1 } ($1 in w) { print }'; } || true)
   fi
 
   sc_name=${STORAGE_CLASS:-${NFS_STORAGE_CLASS:-}}
   sc_raw=""
   if [ -n "$sc_name" ]; then
-    sc_raw=$(kubectl get sc "$sc_name" -o 'jsonpath={.metadata.name}{"\t"}{.provisioner}{"\t"}{.reclaimPolicy}{"\t"}{.volumeBindingMode}' 2>/dev/null | tr -d '\r' || true)
+    sc_raw=$(kubectl get sc "$sc_name" --request-timeout=15s -o 'jsonpath={.metadata.name}{"\t"}{.provisioner}{"\t"}{.reclaimPolicy}{"\t"}{.volumeBindingMode}' 2>/dev/null | tr -d '\r' || true)
   fi
   pvc_raw=$($K get pvc -l "app.kubernetes.io/instance=$REL" -o 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{.spec.volumeName}{"\t"}{.spec.storageClassName}{"\t"}{.status.capacity.storage}{"\t"}{.spec.volumeMode}{"\n"}{end}' 2>/dev/null | tr -d '\r' || true)
   pv_raw=""
   if [ -n "$pvc_raw" ]; then
-    pv_raw=$({ kubectl get pv -o 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.spec.persistentVolumeReclaimPolicy}{"\t"}{.spec.capacity.storage}{"\n"}{end}' 2>/dev/null | tr -d '\r'; } || true)
+    pv_raw=$({ kubectl get pv --request-timeout=15s -o 'jsonpath={range .items[*]}{.metadata.name}{"\t"}{.spec.persistentVolumeReclaimPolicy}{"\t"}{.spec.capacity.storage}{"\n"}{end}' 2>/dev/null | tr -d '\r'; } || true)
     pvc_raw=$(awk -F'\t' -v pvs="$pv_raw" '
       BEGIN { n = split(pvs, a, "\n"); for (i = 1; i <= n; i++) { if (split(a[i], f, "\t") >= 1 && f[1] != "") { pr[f[1]] = f[2]; pc[f[1]] = f[3] } } }
       $1 != "" { print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" pr[$3] "\t" pc[$3] }' <<< "$pvc_raw" || true)
