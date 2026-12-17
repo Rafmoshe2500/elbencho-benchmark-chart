@@ -5,6 +5,7 @@
 #   2. Environment variables
 #   3. PROFILE (benchmarks/profiles/<name>.env)
 #   4. Protocol defaults (benchmarks/<proto>/profile.env) and per-test defaults
+#      (exception: tests 18 / pgd keep their own WARMUP / DURATION defaults - a profile does not set them)
 #   5. Global defaults (benchmarks/lib/run.sh)
 #
 # Caller must set BENCH_DIR (the benchmarks/ directory). Uses log/die if defined.
@@ -85,6 +86,9 @@ load_profile() {
       overridden+=("$k")
     elif [ "$k" = PRECOND ] && [ "$v" != fill ] && [ "${PROTO:-}" != raw-block ]; then
       skipped+=("$k=$v (raw-block only)")
+    elif [[ $k == WARMUP || $k == DURATION ]] && [[ ${TEST:-} == 18 || ${TEST:-} == pgd ]]; then
+      # the S3 matrix has its own timing defaults (DURATION=600 per cell, WARMUP=0): a profile does not change them
+      skipped+=("$k=$v (test ${TEST} keeps its own default)")
     else
       export "$k=$v"
       applied+=("$k=$v")

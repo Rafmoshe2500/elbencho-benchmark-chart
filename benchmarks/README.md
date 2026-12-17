@@ -80,6 +80,10 @@ From highest to lowest:
 
 Profiles are parsed line by line (not blindly `source`d), so explicit CLI arguments and environment variables always win (e.g. `WARMUP=0` or `COOLDOWN=0` overrides `PROFILE=research`).
 
+Two exceptions are applied by the profile loader (and logged as `skipped`): `PRECOND=steady` of `research` is set on
+raw-block only, and the S3 matrix (test 18 / `pgd`) keeps its own timing defaults (`DURATION=600` per cell,
+`WARMUP=0`) under every profile.
+
 ### Dry-run preview (`PLAN=1`)
 
 Add `PLAN=1` to any test wrapper, `run.sh`, `deploy.sh`, `run-suite.sh` or `compare.sh` (for S3 test 18, `MATRIX_PLAN=1` stays as an alias). It resolves parameters, `PODS=auto` / `CPU=auto` (read-only `kubectl get nodes` / `pods`), `size_dataset`, `cache_check`, read-only PVC state, and rendered Helm values, then prints the deployment, dataset size, prepare decision, every `elbencho` command in order (`eb_show` form, secrets masked), and an estimated total time — then exits 0 with **no** `helm install`, PVC creation/deletion, `kubectl scale`, `kubectl exec`, Secret creation, or `RESULTS_DIR` writes. Read-only `kubectl` lookups are guarded with timeouts and skipped if `kubectl` is unavailable (when `PODS` is explicit). Sweeps (`12`/`17`), latency curves (`19`), the S3 matrix (`18`), and `REPEATS` list the planned steps and expand the first step in full.
