@@ -57,7 +57,7 @@ help_print_all() {
 help_test_desc() {   # help_test_desc <test-id> -> "<slug>|<summary>"
   case "$1" in
     01) echo "write-iops|Max random write IOPS (4k, O_DIRECT; S3: PUT of OBJ_SIZE objects)" ;;
-    02) echo "read-iops|Max random read IOPS (4k, O_DIRECT; S3: GET with --s3fastget)" ;;
+    02) echo "read-iops|Max random read IOPS (4k, O_DIRECT; S3: random-object GET with --s3randobj --s3fastget)" ;;
     03) echo "write-throughput|Max sequential write throughput (1m; S3: 256m objects, 16m parts)" ;;
     04) echo "read-throughput|Max sequential read throughput (1m; S3: 256m objects, 16m ranges)" ;;
     05) echo "mix70-32k-128k|70/30 random read/write mix, 32k/64k/128k blocks/objects" ;;

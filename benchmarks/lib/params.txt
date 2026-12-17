@@ -12,7 +12,7 @@ RELEASE_PREFIX|eb|deployment|Helm release prefix (e.g. eb-blk, eb-nfs-single; co
 CHART|charts/elbencho|deployment|Path to the elbencho Helm chart
 IMAGE_REPO|chart default|deployment|Override elbencho container image repository (e.g. air-gapped mirror)
 IMAGE_TAG|chart default|deployment|Override elbencho container image tag
-PODS|2 (17/compare: auto)|deployment|Number of elbencho daemon pods, or auto (PODS_PER_NODE per Ready node)
+PODS|auto|deployment|Number of elbencho daemon pods, or auto (PODS_PER_NODE per Ready node; set e.g. PODS=10 if no node-list permission)
 PODS_PER_NODE|1|deployment|PODS=auto: number of daemon pods scheduled per node
 TOLERATE_ALL|1 if PODS=auto else 0|deployment|1 = tolerate all node taints (includes control-plane nodes)
 SPREAD|preferred|deployment|Daemon placement across nodes: preferred, required, even or none

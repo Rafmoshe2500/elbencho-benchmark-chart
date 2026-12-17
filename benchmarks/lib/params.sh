@@ -22,8 +22,7 @@ init_global_defaults() {
 : "${CHART:=$REPO_DIR/charts/elbencho}"
 : "${IMAGE_REPO:=}"            # default: chart default (rafmoshe2500/elbencho, see ../Dockerfile)
 : "${IMAGE_TAG:=}"             # default: chart default (v<appVersion>)
-[ "$TEST" = 17 ] && : "${PODS:=auto}"   # find-max: load generators on every node unless told otherwise
-: "${PODS:=2}"                 # number of elbencho daemons (load generators); auto = PODS_PER_NODE on every node
+: "${PODS:=auto}"              # number of elbencho daemons (load generators); auto = PODS_PER_NODE on every node
 : "${PODS_PER_NODE:=1}"        # PODS=auto: daemons per node
 : "${TOLERATE_ALL:=}"          # 1 = tolerate every node taint (control plane...). Default: 1 with PODS=auto, else 0
 : "${SPREAD:=preferred}"       # spread daemons over nodes: preferred | required | even | none

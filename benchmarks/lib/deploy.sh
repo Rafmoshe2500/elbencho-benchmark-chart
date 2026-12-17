@@ -12,14 +12,19 @@ resolve_auto() {
     [ "$PODS" -ge 1 ] 2>/dev/null || die "PODS must be a number or 'auto', got '$PODS'"
     return 0
   fi
-  local sel=() nodes count
-  command -v kubectl >/dev/null || die "PODS=auto / CPU=auto need kubectl (kubectl get nodes) - set PODS and CPU by hand"
+  local sel=() nodes count err
+  command -v kubectl >/dev/null || die "PODS=auto (default) needs 'kubectl get nodes' to count cluster nodes. Install kubectl or specify the pod count explicitly, e.g. PODS=10 (and optionally CPU=4)."
   [ -n "$NODE_SELECTOR" ] && sel=(-l "$NODE_SELECTOR")
   local rtmo=()
   if [ "${PLAN:-0}" = 1 ]; then rtmo=(--request-timeout=15s); fi
   # name, unschedulable, taint effects, allocatable cpu, Ready
-  nodes=$(kubectl get nodes ${rtmo[@]+"${rtmo[@]}"} ${sel[@]+"${sel[@]}"} --no-headers -o 'custom-columns=N:.metadata.name,U:.spec.unschedulable,T:.spec.taints[*].effect,C:.status.allocatable.cpu,R:.status.conditions[?(@.type=="Ready")].status') \
-    || die "PODS=auto / CPU=auto need permission to list nodes (kubectl get nodes) - set PODS and CPU by hand"
+  if ! nodes=$(kubectl get nodes ${rtmo[@]+"${rtmo[@]}"} ${sel[@]+"${sel[@]}"} --no-headers -o 'custom-columns=N:.metadata.name,U:.spec.unschedulable,T:.spec.taints[*].effect,C:.status.allocatable.cpu,R:.status.conditions[?(@.type=="Ready")].status' 2>&1); then
+    err=$(printf '%s\n' "$nodes" | tr -d '\r' | head -1)
+    if printf '%s' "$nodes" | grep -qiE 'forbidden|unauthorized|cannot list resource'; then
+      die "PODS=auto (default) has no permission to list cluster nodes ('kubectl get nodes' denied: $err). Specify the pod count explicitly instead, e.g. PODS=10 (and optionally CPU=4)."
+    fi
+    die "PODS=auto (default) failed to query cluster nodes via 'kubectl get nodes' ($err). Check cluster access/permissions or specify the pod count explicitly, e.g. PODS=10 (and optionally CPU=4)."
+  fi
   nodes=$(printf '%s\n' "$nodes" | awk -v tol="$TOLERATE_ALL" '$2!="true" && $5=="True" && (tol==1 || $3 !~ /NoSchedule|NoExecute/) { print $1, $4 }')
   count=$(printf '%s\n' "$nodes" | grep -c . || true)
   [ "$count" -ge 1 ] || die "no Ready, schedulable node found${NODE_SELECTOR:+ for NODE_SELECTOR=$NODE_SELECTOR}$([ "$TOLERATE_ALL" = 1 ] || echo ' (tainted nodes are skipped: TOLERATE_ALL=1 includes them)')"

@@ -175,7 +175,7 @@ mix_test() {
   local wt=$(( THREADS - rt )); [ "$wt" -lt 1 ] && wt=1
   log "mixed run: $rt reader + $wt writer threads per daemon, object sizes $BS_MIX"
   local rd wr
-  rd=$(eb_cmd mix-read 1 ELBENCHO_HOSTS -r --s3fastget -t "$rt" --treefile "$tree" -b "$maxb" --s3objprefix "$prefix/r/" "${TIMED[@]}" --start '$S' "$BUCKETS_PATH")
+  rd=$(eb_cmd mix-read 1 ELBENCHO_HOSTS -r --s3fastget -t "$rt" --treefile "$tree" --treerand -b "$maxb" --s3objprefix "$prefix/r/" "${TIMED[@]}" --start '$S' "$BUCKETS_PATH")
   wr=$(eb_cmd mix-write 1 ELBENCHO_HOSTS_2 -w -t "$wt" --treefile "$tree" -b "$maxb" --s3objprefix "$prefix/w/" "${TIMED[@]}" --start '$S' "$BUCKETS_PATH")
   eb_pair mix-read "$rd" mix-write "$wr"   # common start after the treefile reached every daemon
 }
@@ -447,7 +447,8 @@ run_test() {
            else prepare_iops   # overwrite: every PUT replaces an existing object (the same keys in a loop)
                 eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH"; fi ;;
     02|08) prepare_iops
-           eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3fastget -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
+           eb "$TNAME" 1 ELBENCHO_HOSTS -r --s3randobj --s3fastget -t "$THREADS" --iodepth "$IODEPTH" "${IOPS_DS[@]}" \
+              --randamount "$(( $(dataset_bytes) * 1000 ))" "${TIMED[@]}" "$BUCKETS_PATH" ;;
     03)    if [ "$WRITE_MODE" = fresh ]; then s3_fresh -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS"
            else prepare_tput
                 eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "${TIMED[@]}" "$BUCKETS_PATH"; fi ;;
@@ -466,7 +467,7 @@ run_test() {
            fi
            lat_log
            eb lat-put 1 "$LAT_HOSTS" -w "${l[@]}" "${TIMED[@]}" "$BUCKETS_PATH"
-           eb lat-get 1 "$LAT_HOSTS" -r --s3fastget "${l[@]}" "${TIMED[@]}" "$BUCKETS_PATH" ;;
+           eb lat-get 1 "$LAT_HOSTS" -r --s3randobj --s3fastget "${l[@]}" --randamount "$(( $(dataset_bytes) * 1000 ))" "${TIMED[@]}" "$BUCKETS_PATH" ;;
     16)    # random byte-range GETs inside large objects (analytics engines reading Parquet/ORC)
            local r=(-n 1 -N "$OBJECTS" -s "$OBJ_SIZE" --s3objprefix range/)
            local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS"
