@@ -34,12 +34,13 @@ TARGET=$1; shift
 RESULTS_DIR=${RESULTS_DIR:-$BENCH_DIR/results}
 OUT=${OUT:-}
 ARG_S3_SECRET=0   # 1 = an S3 secret was given as a KEY=VALUE argument (an ambient environment variable does not count)
+ARG_S3_VALS=()
 for kv in "$@"; do
   case "$kv" in
     OUT=*) OUT=${kv#OUT=} ;;
     RESULTS_DIR=*) RESULTS_DIR=${kv#RESULTS_DIR=} ;;
-    S3_SECRET_KEY=*) S3_SECRET_KEY=${kv#S3_SECRET_KEY=}; [ -z "$S3_SECRET_KEY" ] || ARG_S3_SECRET=1 ;;
-    AWS_SECRET_ACCESS_KEY=*) AWS_SECRET_ACCESS_KEY=${kv#AWS_SECRET_ACCESS_KEY=}; [ -z "$AWS_SECRET_ACCESS_KEY" ] || ARG_S3_SECRET=1 ;;
+    S3_SECRET_KEY=*) S3_SECRET_KEY=${kv#S3_SECRET_KEY=}; ARG_S3_SECRET=1; ARG_S3_VALS+=("$S3_SECRET_KEY") ;;
+    AWS_SECRET_ACCESS_KEY=*) AWS_SECRET_ACCESS_KEY=${kv#AWS_SECRET_ACCESS_KEY=}; ARG_S3_SECRET=1; ARG_S3_VALS+=("$AWS_SECRET_ACCESS_KEY") ;;
     PROM_TOKEN=*) PROM_TOKEN=${kv#PROM_TOKEN=} ;;
     *) die "unknown argument '$kv' (expected OUT=..., RESULTS_DIR=...)" ;;
   esac
@@ -295,12 +296,15 @@ fi
 # Collect literal S3 secret and PROM token values (never access keys: e.g. 'bench' collides with 'elbencho').
 SECRET_NAMES=()
 SECRET_VALS=()
+is_placeholder() {   # only exact placeholders: empty, a variable reference ($NAME / ${NAME}), <REDACTED>, empty quotes
+  [ -n "$1" ] || return 0
+  if [[ $1 =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then return 0; fi
+  case "$1" in '<REDACTED>'|'""'|"''") return 0 ;; esac
+  return 1
+}
 add_secret() {   # add_secret <label> <value>
   local lbl=$1 val=$2 existing
-  [ -n "$val" ] || return 0
-  # only exact placeholders are skipped: a variable reference ($NAME / ${NAME}), <REDACTED>, empty quotes
-  if [[ $val =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then return 0; fi
-  case "$val" in '<REDACTED>'|'""'|"''") return 0 ;; esac
+  if is_placeholder "$val"; then return 0; fi
   for existing in ${SECRET_VALS[@]+"${SECRET_VALS[@]}"}; do
     if [ "$existing" = "$val" ]; then return 0; fi
   done
@@ -311,6 +315,12 @@ add_secret() {   # add_secret <label> <value>
 add_secret "S3_SECRET_KEY" "${S3_SECRET_KEY:-}"
 add_secret "AWS_SECRET_ACCESS_KEY" "${AWS_SECRET_ACCESS_KEY:-}"
 add_secret "PROM_TOKEN" "${PROM_TOKEN:-}"
+# a secret given on the command line counts for coverage only when it is a real value that is scanned for
+if [ "$ARG_S3_SECRET" = 1 ]; then
+  for sv in ${ARG_S3_VALS[@]+"${ARG_S3_VALS[@]}"}; do
+    if is_placeholder "$sv"; then die "the S3 secret given on the command line is a placeholder, not a value to scan for"; fi
+  done
+fi
 
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -366,7 +376,7 @@ while IFS= read -r f; do
   elif ! command -v kubectl >/dev/null 2>&1; then
     why="kubectl not found"
   else
-    cur=$(kubectl -n "$ns" get secret "$sn" --request-timeout=15s -o 'jsonpath={.metadata.uid} {.metadata.resourceVersion}' 2>/dev/null || true)
+    cur=$(kubectl -n "$ns" get secret "$sn" --request-timeout=15s -o 'jsonpath={.metadata.uid}/{.metadata.resourceVersion}' 2>/dev/null || true)
     if [ -z "$cur" ]; then
       why="Secret $ns/$sn not readable"
     elif [ "$cur" != "$rec" ]; then
@@ -380,7 +390,9 @@ while IFS= read -r f; do
     add_secret "AWS_SECRET_ACCESS_KEY (Secret $ns/$sn)" "$v"
   else
     UNRESOLVED+=("${d#"$STAGE/"}: $why")
-    case " $UNRESOLVED_IDS " in *" ${ns:-?}/${sn:-?} "*) ;; *) UNRESOLVED_IDS="$UNRESOLVED_IDS ${ns:-?}/${sn:-?}" ;; esac
+    # distinct Secret versions: a run with an unknown identity gets its own key (unknown identities never merge)
+    if [ -n "$rec" ] && [ -n "$ns" ] && [ -n "$sn" ]; then key="$ns/$sn@${rec//[[:space:]]/_}"; else key="unknown#${#UNRESOLVED[@]}"; fi
+    case " $UNRESOLVED_IDS " in *" $key "*) ;; *) UNRESOLVED_IDS="$UNRESOLVED_IDS $key" ;; esac
   fi
 done < <(find "$STAGE" -type f -name params.env | LC_ALL=C sort)
 # A secret given on the package.sh command line (not from the environment) covers the unresolved runs only when

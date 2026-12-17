@@ -286,6 +286,7 @@ deploy() {
   pvc_reconcile
   if declare -F profile_predeploy >/dev/null; then profile_predeploy; fi
   render_values
+  s3_secret_pin
   log "deploying $REL ($PODS daemons, layout=$LAYOUT) in namespace $NAMESPACE"
   # no --wait: the readiness wait is done below, after the daemons have been restarted at once
   # shellcheck disable=SC2086

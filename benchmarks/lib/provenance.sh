@@ -21,12 +21,6 @@ write_env_json() {
   local pod_map nodes_raw uniq_nodes sc_raw pvc_raw pv_raw
   local mfile="$RUN_DIR/.env-mounts" sfile="$RUN_DIR/.env-skew"
   local idx i p pids=() mounts_total=0
-  # S3: the identity (not the value) of the Secret this run used, so package.sh can tell whether the Secret it reads
-  # later to scan for leaks is still the same one (not recreated / rotated since)
-  if [ "$FAMILY" = s3 ] && [ -n "${S3_SECRET_NAME:-}" ]; then
-    kubectl -n "$NAMESPACE" get secret "$S3_SECRET_NAME" --request-timeout=15s \
-      -o 'jsonpath={.metadata.uid} {.metadata.resourceVersion}' > "$RUN_DIR/s3-secret.id" 2>/dev/null || rm -f "$RUN_DIR/s3-secret.id"
-  fi
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   git_sha=unknown
   if command -v git >/dev/null 2>&1; then
@@ -219,5 +213,31 @@ write_env_json() {
   } > "$tmp"
   mv "$tmp" "$out"
   rm -f "$mfile" "$sfile"
+  return 0
+}
+
+# S3 Secret identity (uid / resourceVersion, never the value), so package.sh can scan for the value the pods really
+# used. s3_secret_pin (deploy, after render_values) records it and puts it into a pod annotation: a recreated or
+# rotated Secret changes the pod template, so the pods restart and load it. s3_secret_verify (end of the run) drops
+# the record when the Secret changed during the run (the pods may hold either value: package.sh then fails closed).
+s3_secret_id() {
+  kubectl -n "$NAMESPACE" get secret "$S3_SECRET_NAME" --request-timeout=15s \
+    -o 'jsonpath={.metadata.uid}/{.metadata.resourceVersion}' 2>/dev/null || true
+}
+s3_secret_pin() {
+  rm -f "$RUN_DIR/s3-secret.id"
+  [ "$FAMILY" = s3 ] && [ -n "${S3_SECRET_NAME:-}" ] || return 0
+  local id; id=$(s3_secret_id)
+  [ -n "$id" ] || return 0
+  printf 'podAnnotations:\n  elbencho.io/s3-secret-version: "%s"\n' "$id" >> "$VALUES"
+  printf '%s' "$id" > "$RUN_DIR/s3-secret.id"
+  return 0
+}
+s3_secret_verify() {
+  [ -f "$RUN_DIR/s3-secret.id" ] || return 0
+  if [ "$(s3_secret_id)" != "$(cat "$RUN_DIR/s3-secret.id")" ]; then
+    rm -f "$RUN_DIR/s3-secret.id"
+    warn "the S3 Secret $S3_SECRET_NAME changed during the run: package.sh will need S3_SECRET_KEY=<the old secret> (or ALLOW_UNSCANNED=1)"
+  fi
   return 0
 }

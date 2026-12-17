@@ -421,7 +421,8 @@ tar -xzf benchmarks/results/package-raw-block-02-read-iops-20261217-103418.tar.g
 ```
 For S3 runs the secret value to scan for is also read from the run's Kubernetes Secret
 (`existingSecret` in the run's `values.yaml`; only if its uid / resourceVersion still match `s3-secret.id`, saved at
-the run, i.e. it was not recreated or rotated since), and every file is checked for generic leaks too
+the deploy and set as pod annotation `elbencho.io/s3-secret-version`, so a rotated Secret restarts the pods; a Secret that
+changed during the run drops the record), and every file is checked for generic leaks too
 (`Authorization: Bearer|Basic ...` headers, `user:password@` URLs). If the S3 secret value cannot be found
 (no `S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY` and the Secret is not readable), the bundle is refused:
 pass `S3_SECRET_KEY=<secret>` as an argument (used only for the scan; an environment variable does not count, and one

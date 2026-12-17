@@ -236,6 +236,7 @@ summarize() {
 finish() {
   if [ "${PLAN:-0}" = 1 ]; then die "internal error: finish called during PLAN=1"; fi
   fetch
+  s3_secret_verify
   echo
   log "RESULTS  $PROTO / $TEST-$TNAME  (pods=$PODS layout=$LAYOUT)"
   summarize
