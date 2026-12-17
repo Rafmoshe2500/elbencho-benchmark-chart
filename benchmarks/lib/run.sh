@@ -160,6 +160,7 @@ command -v helm >/dev/null || die "helm not found"
 : "${REPEATS:=1}"              # run the measured part N times: median / min / max / CoV per phase (prepare runs once)
 : "${STEADY_COV:=10}"          # a phase is "unsteady" when the per-interval rate varies more than this % (CoV) ...
 : "${STEADY_DRIFT:=10}"        # ... or the last third differs from the first third by more than this %
+: "${SKEW_MAX_PCT:=125}"       # PODS > 1: warn when fastest/slowest daemon IOPS (--svcminmax) exceeds this % (125 = 1.25x)
 : "${LIVE_INT:=}"              # ms between live samples (console + <phase>.live time series). Default: ~30 samples per phase, 1000-5000
 : "${WRITE_MODE:=overwrite}"   # write tests: 03 (nfs, xfs), 01 03 09 (s3). overwrite = rewrite an existing, prepared dataset
                                # fresh = write data that did not exist before (new files / new object keys, removed afterwards)
@@ -505,6 +506,7 @@ for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/nul
 [ "$REPEATS" -ge 1 ] || die "REPEATS must be >= 1"
 [[ $NET_MAX_PCT =~ ^[0-9]+$ ]] && [ "$NET_MAX_PCT" -ge 1 ] && [ "$NET_MAX_PCT" -le 100 ] || die "NET_MAX_PCT must be a whole percent 1..100, got '$NET_MAX_PCT'"
 [ -z "$NET_GBPS" ] || [[ $NET_GBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || die "NET_GBPS must be a number of Gbit/s (e.g. 25), got '$NET_GBPS'"
+[[ $SKEW_MAX_PCT =~ ^[0-9]+$ ]] && [ "$SKEW_MAX_PCT" -ge 100 ] || die "SKEW_MAX_PCT must be a whole percent >= 100 (e.g. 125), got '$SKEW_MAX_PCT'"
 [[ $LAT_PODS == all ]] || [[ $LAT_PODS =~ ^[1-9][0-9]*$ ]] || die "LAT_PODS must be a positive integer or 'all', got '$LAT_PODS'"
 [[ $COOLDOWN =~ ^[0-9]+$ ]] || die "COOLDOWN must be a whole number of seconds >= 0, got '$COOLDOWN'"
 if [ -n "$COOLDOWN_CMD" ] && [ "$COOLDOWN" -eq 0 ]; then
@@ -1025,7 +1027,7 @@ PARAM_KEYS=(
   DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY
   OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL
   WARMUP COOLDOWN COOLDOWN_CMD PRECOND PRECOND_BS PRECOND_ROUND_S PRECOND_MAX_ROUNDS
-  REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE
+  REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT SKEW_MAX_PCT LIVE_INT WRITE_MODE
   NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS
 )
 {
@@ -1891,22 +1893,51 @@ cool_of() {
   printf '0'
 }
 
+# Per-operation min/max daemon IOPS from --svcminmax in <phase>.txt:
+#   "OP=min:max:min_pod:max_pod;" (empty when absent, e.g. 1 daemon or metadata phases)
+svc_minmax() {
+  [ -s "$1" ] || return 0
+  awk '
+    function num(s, key) {
+      if (!match(s, key "=[0-9]+([.][0-9]+)?")) return ""
+      return substr(s, RSTART + length(key) + 1, RLENGTH - length(key) - 1)
+    }
+    function host(s, key,   r) {
+      if (!match(s, key "=[0-9]+([.][0-9]+)? \\([^)]+\\)")) return ""
+      r = substr(s, RSTART, RLENGTH)
+      sub(/^[^(]*\(/, "", r); sub(/\)$/, "", r)
+      sub(/:[0-9]+$/, "", r); sub(/\..*$/, "", r)
+      return r
+    }
+    /^[A-Z]/ && $1 != "OPERATION" && $1 != "ISO" && $1 != "LABEL:" && $1 != "COMMAND" { op = $1 }
+    /^[ \t]+Svc IOPS[ \t]*:/ {
+      mn = num($0, "min"); mx = num($0, "max")
+      if (op != "" && mn != "" && mx != "") {
+        if (!(op in seen)) { seen[op] = 1; ops[++n] = op }
+        v[op] = mn ":" mx ":" host($0, "min") ":" host($0, "max")
+      }
+    }
+    END { for (i = 1; i <= n; i++) printf "%s=%s;", ops[i], v[ops[i]] }' "$1" 2>/dev/null || true
+}
+
 summarize() {
-  local f out="$RUN_DIR/summary.txt"
-  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode,net_gbps_node,net_pct,cooldown_s"
+  local f out="$RUN_DIR/summary.txt" swarn="$RUN_DIR/.skew-warn"
+  : > "$swarn"
+  local hdr="date,protocol,test,layout,pods,nconnect,threads,iodepth,block,phase,operation,iops,read_iops,total_iops,mib_s,read_mib_s,lat_avg_us,read_lat_avg_us,p99_us,read_p99_us,elapsed_ms_last,dataset_gib,run_dir,sweep_id,client_cpu_pct,p50_us,read_p50_us,p999_us,read_p999_us,steady_cov_pct,steady_drift_pct,steady,repeat_id,warmup_s,write_mode,net_gbps_node,net_pct,cooldown_s,svc_iops_min,svc_iops_max,svc_skew_pct"
   if [ -f "$RESULTS_DIR/summary.csv" ] && [ "$(head -1 "$RESULTS_DIR/summary.csv")" != "$hdr" ]; then
     mv "$RESULTS_DIR/summary.csv" "$RESULTS_DIR/summary-old-$RUN_ID.csv"   # older column layout
   fi
   [ -f "$RESULTS_DIR/summary.csv" ] || echo "$hdr" > "$RESULTS_DIR/summary.csv"
   {
-    printf '%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s\n' PHASE OP IOPS RD-IOPS TOTAL-IOPS MiB/s RD-MiB/s LAT-us RD-LAT-us CPU% COV% DRIFT%
+    printf '%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s %6s\n' PHASE OP IOPS RD-IOPS TOTAL-IOPS MiB/s RD-MiB/s LAT-us RD-LAT-us CPU% COV% DRIFT% SKEW%
     for f in $(ls -tr "$RUN_DIR"/*.csv 2>/dev/null); do
       [ -e "$f" ] || continue
-      local ph pcts st
-      ph=$(basename "$f" .csv); pcts=$(lat_pcts "${f%.csv}.txt"); st=$(steady "$ph")
-      awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v meta1="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT" -v def_pods="$PODS" -v meta2="${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
+      local ph pcts st sm
+      ph=$(basename "$f" .csv); pcts=$(lat_pcts "${f%.csv}.txt"); st=$(steady "$ph"); sm=$(svc_minmax "${f%.csv}.txt")
+      awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v swarn="$swarn" -v smax="$SKEW_MAX_PCT" -v sm="$sm" -v meta1="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT" -v def_pods="$PODS" -v meta2="${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
           -v tail="${REPEAT_ID:-},$([ -e "$RUN_DIR/.warm-$ph" ] && echo "$WARMUP" || echo 0),$WRITE_MODE,$(net_of "${f%.csv}.cpu"),$(cool_of "$RUN_DIR/.cool-$ph")" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
         BEGIN { n=split(pcts, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) pc[kv[1]]=kv[2]
+                m=split(sm, b, ";"); for (i=1;i<=m;i++) if (split(b[i], kv, "=")==2) sv[kv[1]]=kv[2]
                 split(st, s, " "); if (s[1]=="-") s[1]=""; if (s[2]=="-") s[2]=""; if (s[4]=="-") s[4]="" }
         NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
         # [first] = all workers still running (stonewall). If that phase was too short to measure
@@ -1921,9 +1952,26 @@ summarize() {
           la=g("IO lat us [avg]"); if (la=="") la=g("Ent lat us [avg]")
           lr=g("rwmix read IO lat us [avg]"); if (lr=="") lr=g("rwmix read Ent lat us [avg]")
           split(pc[op], q, ":")   # w50 w99 w999 r50 r99 r999
-          printf "%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s\n", phase, op, iops, (r==""?"-":r), tot, g("MiB/s [first]"), (r==""?"-":g("rwmix read MiB/s [first]")), la, lr, (cpu==""?"-":cpu), (s[1]==""?"-":s[1]), (s[2]==""?"-":s[2])
+          smn=""; smx=""; spct=""; sdisp="-"
+          if (op in sv) {
+            split(sv[op], svf, ":")
+            smn=svf[1]; smx=svf[2]; smnh=svf[3]; smxh=svf[4]
+            if (smn+0 > 0) {
+              ratio = 100 * (smx+0) / (smn+0)
+              spct = sprintf("%.1f", ratio); sdisp = spct
+              if (phase !~ /^(prepare|precond|mkbucket)/ && ratio > smax+0) {
+                printf "daemon skew in %s (%s): min=%s (%s) max=%s (%s) IOPS, max/min=%s%% (limit SKEW_MAX_PCT=%s%%)\n", phase, op, smn, smnh, smx, smxh, spct, smax >> swarn
+              }
+            } else if (smx+0 > 0) {
+              sdisp = "inf"
+              if (phase !~ /^(prepare|precond|mkbucket)/) {
+                printf "daemon skew in %s (%s): min=%s (%s) max=%s (%s) IOPS, max/min=inf (limit SKEW_MAX_PCT=%s%%)\n", phase, op, smn, smnh, smx, smxh, smax >> swarn
+              }
+            }
+          }
+          printf "%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s %6s\n", phase, op, iops, (r==""?"-":r), tot, g("MiB/s [first]"), (r==""?"-":g("rwmix read MiB/s [first]")), la, lr, (cpu==""?"-":cpu), (s[1]==""?"-":s[1]), (s[2]==""?"-":s[2]), sdisp
           hp=g("hosts"); if (hp !~ /^[1-9][0-9]*$/) hp=def_pods
-          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta1, hp, meta2, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), g("rwmix read MiB/s [first]"), la, lr, q[2], q[5], $(h["time ms [last]"]), dsg, dir, sw, cpu, q[1], q[4], q[3], q[6], s[1], s[2], s[4], tail >> sum
+          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta1, hp, meta2, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), (r==""?"":g("rwmix read MiB/s [first]")), la, lr, q[2], q[5], $(h["time ms [last]"]), dsg, dir, sw, cpu, q[1], q[4], q[3], q[6], s[1], s[2], s[4], tail, smn, smx, spct >> sum
         }' "$f"
     done
   } | tee "$out"
@@ -1942,6 +1990,15 @@ summarize() {
   un=$(for f in "$RUN_DIR"/*.live; do [ -e "$f" ] || continue; ph=$(basename "$f" .live); set -- $(steady "$ph"); if [ "$4" = unsteady ]; then echo "$ph (CoV $1%, drift $2%)"; fi; done)
   [ -z "$un" ] || { echo "UNSTEADY: the rate changed during: $(echo $un | sed 's/) /), /g'). The number is an average over a moving target:"
                     echo "          longer WARMUP / DURATION, or look at <phase>.live (one row per ${LIVE_INT} ms) for where it moved."; } | tee -a "$out"
+  if [ -s "$swarn" ]; then
+    local sl
+    while IFS= read -r sl; do
+      [ -n "$sl" ] || continue
+      echo "SKEW:     $sl (check slow nodes, uneven placement, or noisy neighbours)" | tee -a "$out"
+      warn "$sl"
+    done < "$swarn"
+  fi
+  rm -f "$swarn"
   if [ -s "$RUN_DIR/.cooldowns" ]; then
     awk -F'\t' '{ printf "COOLDOWN  after %s before %s: %ss (%s)\n", $1, $2, $3, $4 }' "$RUN_DIR/.cooldowns" | tee -a "$out"
   fi
