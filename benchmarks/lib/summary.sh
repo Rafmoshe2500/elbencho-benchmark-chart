@@ -253,7 +253,11 @@ finish() {
       printf 'TARGET %-14s read avg %s / p99 %s ms, write avg %s / p99 %s ms  ->  %s  (%s)\n' "$g" "$ra" "$rp" "$wa" "$wp" "$v" "$(slo_text "$TEST")"
     done <<< "$(run_rows "$RUN_DIR")" | tee -a "$RUN_DIR/summary.txt"
   fi
-  if declare -F cover_check >/dev/null; then cover_check | tee -a "$RUN_DIR/summary.txt"; fi
+  local cover=""
+  if declare -F cover_check >/dev/null; then cover=$(cover_check); fi
+  if [ -n "$cover" ]; then printf '%s\n' "$cover" | tee -a "$RUN_DIR/summary.txt"; fi
+  echo
+  final_report "$cover"
   log "saved to: $RUN_DIR"
   if [ "$KEEP" != 1 ]; then
     log "KEEP=0: removing deployment $REL"

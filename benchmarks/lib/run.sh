@@ -14,7 +14,7 @@ warn() { printf '\033[1;33m[bench] WARNING:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[bench] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # Source engine modules in deterministic order (pure function/constant definitions).
-for _mod in help profile plan params summary sweeps deploy exec metrics dataset provenance; do
+for _mod in help profile plan params summary report sweeps deploy exec metrics dataset provenance; do
   # shellcheck disable=SC1090
   source "$BENCH_DIR/lib/$_mod.sh"
 done

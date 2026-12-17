@@ -1028,7 +1028,60 @@ run two coordinated benchmarks at once.
 
 ## Results
 
+### The final report (end of every run)
+
+Every run ends with one table: the measured numbers of every phase, every quality check with a status, and a
+single verdict. It is also saved as `report.txt` in the run directory (plain text; on a terminal the status words
+are coloured, `NO_COLOR=1` turns that off). Steps of sweeps and latency curves (12 / 17 / 19) write it to the file
+only - those tests print their own table at the end.
+
+```
+========================================================================================================
+  RESULT  raw-block / 02-read-iops    run 20261217-121324
+  setup   2 pod(s) x 16 thread(s) x iodepth 16, block 4k, multi layout, dataset 4.0 GiB, 15 s measured after 3 s warmup
+--------------------------------------------------------------------------------------------------------
+  PHASE             OP              OPS/s     MiB/s    AVG ms    P50 ms    P99 ms  P99.9 ms  STEADY     SKEW
+--------------------------------------------------------------------------------------------------------
+  read-iops         read           18,980        74     24.50     15.36    139.26    241.66  NO         4.0x
+--------------------------------------------------------------------------------------------------------
+  CHECKS
+  [FAIL] latency target  read-iops: read avg 24.50 / p99 139.26 ms  (target: read avg <= 2, p99 <= 5; write avg <= 2, p99 <= 10 (ms))
+  [WARN] steady state    read-iops CoV 16.1%, drift -9.4%  (limits: CoV 10%, drift 10%)
+  [WARN] daemon skew     fastest pod 4.0x the slowest (read-iops: 15415 vs 3847 IOPS)  (limit 1.25x)
+  [ OK ] client CPU      busiest pod 4% of its CPU  (limit 80%)
+  [ -- ] client network  busiest node 0.00 Gbit/s (set NET_GBPS=<NIC Gbit/s> to check the limit)
+  [WARN] dataset reuse   the same data is hit again after 0.9 min. For 20 min at this rate: DATASET_SIZE=87g
+  [WARN] storage cache   unknown - set STORAGE_CACHE=<size> to know if the reads came from cache (dataset 4.0 GiB)
+--------------------------------------------------------------------------------------------------------
+  VERDICT  OVER THE LATENCY TARGET
+           caution: steady state, daemon skew, dataset reuse, storage cache - see CHECKS
+  files    results/raw-block/02-read-iops/20261217-121324  (report.txt summary.txt env.json commands.sh)
+========================================================================================================
+```
+
+How to read it:
+- **Phase table** - per measured phase: operations/s, MiB/s and the latency distribution in ms (avg, p50, p99,
+  p99.9). A 70/30 mix shows its write half, read half and total. `STEADY NO` = the rate moved during the phase,
+  `SKEW` = fastest / slowest daemon.
+- **CHECKS** - `[ OK ]` passed, `[WARN]` the number is real but needs care, `[FAIL]` the result is not what it
+  claims to be, `[ -- ]` not checked (with what to set to check it):
+
+  | check | FAIL / WARN when | fix |
+  |---|---|---|
+  | latency target | a phase is over `LAT_READ` / `LAT_WRITE` (FAIL) | lower the load (test 17 finds the most within target) |
+  | steady state | CoV > `STEADY_COV` or drift > `STEADY_DRIFT` (WARN) | longer `WARMUP` / `DURATION`, `PRECOND` |
+  | daemon skew | fastest / slowest daemon > `SKEW_MAX_PCT` (WARN) | slow node / NIC, uneven placement, noisy neighbours |
+  | client CPU | busiest daemon ≥ `CLIENT_CPU_MAX` % of its CPU (FAIL: CLIENT-LIMITED) | more `PODS` or `CPU` |
+  | client network | busiest node ≥ `NET_MAX_PCT` % of `NET_GBPS` (FAIL: NET-LIMITED) | spread over more nodes |
+  | dataset reuse | IOPS tests go through the dataset faster than `IOPS_COVER_MIN` min (WARN) | the `DATASET_SIZE` it prints |
+  | storage cache | dataset < `CACHE_FACTOR` x `STORAGE_CACHE`, or the cache size unknown (WARN) | larger dataset / set `STORAGE_CACHE` |
+- **VERDICT** - `CLIENT-LIMITED` / `NET-LIMITED` (not a storage result), else `OVER THE LATENCY TARGET` /
+  `WITHIN THE LATENCY TARGET` / `MEASURED (no latency target set)`; `caution` lists the checks that warned.
+
+### Files
+
 Each run writes `results/<protocol>/<NN-test>/<timestamp>/`:
+- `report.txt`: the final report above (phase table, checks, verdict)
 - `summary.txt`: the table printed at the end (IOPS, read IOPS, MiB/s, avg latency, percentiles, the `TARGET`
   verdict and, for IOPS tests, how long the IO needs to go through the dataset)
 - `*.csv` / `*.txt`: elbencho result files for each phase (`prepare`, measured phases)
