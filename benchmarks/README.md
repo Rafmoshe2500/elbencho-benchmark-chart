@@ -420,10 +420,13 @@ tar -xzf benchmarks/results/package-raw-block-02-read-iops-20261217-103418.tar.g
   && (cd package-raw-block-02-read-iops-20261217-103418 && sha256sum -c MANIFEST)
 ```
 For S3 runs the secret value to scan for is also read from the run's Kubernetes Secret
-(`kubectl get secret <REL>-s3-creds`, or `S3_SECRET_NAME`), and every file is checked for generic leaks too
+(`existingSecret` in the run's `values.yaml`; only if its uid / resourceVersion still match `s3-secret.id`, saved at
+the run, i.e. it was not recreated or rotated since), and every file is checked for generic leaks too
 (`Authorization: Bearer|Basic ...` headers, `user:password@` URLs). If the S3 secret value cannot be found
 (no `S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY` and the Secret is not readable), the bundle is refused:
-pass `S3_SECRET_KEY=<secret>` (used only for the scan), or `ALLOW_UNSCANNED=1` to bundle with only the generic checks.
+pass `S3_SECRET_KEY=<secret>` as an argument (used only for the scan; an environment variable does not count, and one
+value covers only runs of one Secret), or `ALLOW_UNSCANNED=1` to bundle with only the generic checks. Runs made before
+`s3-secret.id` existed need one of the two.
 
 ## The tests
 

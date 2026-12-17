@@ -33,12 +33,13 @@ fi
 TARGET=$1; shift
 RESULTS_DIR=${RESULTS_DIR:-$BENCH_DIR/results}
 OUT=${OUT:-}
+ARG_S3_SECRET=0   # 1 = an S3 secret was given as a KEY=VALUE argument (an ambient environment variable does not count)
 for kv in "$@"; do
   case "$kv" in
     OUT=*) OUT=${kv#OUT=} ;;
     RESULTS_DIR=*) RESULTS_DIR=${kv#RESULTS_DIR=} ;;
-    S3_SECRET_KEY=*) S3_SECRET_KEY=${kv#S3_SECRET_KEY=} ;;
-    AWS_SECRET_ACCESS_KEY=*) AWS_SECRET_ACCESS_KEY=${kv#AWS_SECRET_ACCESS_KEY=} ;;
+    S3_SECRET_KEY=*) S3_SECRET_KEY=${kv#S3_SECRET_KEY=}; [ -z "$S3_SECRET_KEY" ] || ARG_S3_SECRET=1 ;;
+    AWS_SECRET_ACCESS_KEY=*) AWS_SECRET_ACCESS_KEY=${kv#AWS_SECRET_ACCESS_KEY=}; [ -z "$AWS_SECRET_ACCESS_KEY" ] || ARG_S3_SECRET=1 ;;
     PROM_TOKEN=*) PROM_TOKEN=${kv#PROM_TOKEN=} ;;
     *) die "unknown argument '$kv' (expected OUT=..., RESULTS_DIR=...)" ;;
   esac
@@ -336,8 +337,8 @@ done < <(find "$STAGE" -type f | LC_ALL=C sort)
 # secret could not be scanned for is refused unless ALLOW_UNSCANNED=1 (checked per run: another run's secret does not count).
 S3_RUNS=0
 UNSCANNED=()
-EXPLICIT_S3=0
-if [ -n "${S3_SECRET_KEY:-}" ] || [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then EXPLICIT_S3=1; fi
+UNRESOLVED=()      # runs whose own Secret could not be read (or changed since the run)
+UNRESOLVED_IDS=""  # their distinct namespace/Secret names
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   ns=""; sn=""; pr=""; d=$(dirname "$f")
@@ -354,22 +355,50 @@ while IFS= read -r f; do
   if [ -f "$d/values.yaml" ]; then
     sn=$(awk '/^[[:space:]]*existingSecret[[:space:]]*:/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["'\''[:space:]]/, "", v); print v; exit }' "$d/values.yaml" | tr -d '\r')
   fi
-  v=""
-  if [[ $ns =~ ^[a-z0-9.-]+$ && $sn =~ ^[a-z0-9.-]+$ ]] && command -v kubectl >/dev/null 2>&1; then
-    v=$(kubectl -n "$ns" get secret "$sn" --request-timeout=15s -o 'jsonpath={.data.AWS_SECRET_ACCESS_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)
+  # the Secret must still be the one the run used: its uid / resourceVersion were saved in s3-secret.id at the run
+  # (a recreated or rotated Secret holds another value, so scanning for it would prove nothing)
+  v=""; why="Secret not recorded"
+  rec=""; [ -f "$d/s3-secret.id" ] && rec=$(tr -d '\r\n' < "$d/s3-secret.id")
+  if [ -z "$rec" ]; then
+    why="the run did not record its Secret identity (s3-secret.id)"
+  elif ! [[ $ns =~ ^[a-z0-9.-]+$ && $sn =~ ^[a-z0-9.-]+$ ]]; then
+    why="Secret name / namespace not recorded"
+  elif ! command -v kubectl >/dev/null 2>&1; then
+    why="kubectl not found"
+  else
+    cur=$(kubectl -n "$ns" get secret "$sn" --request-timeout=15s -o 'jsonpath={.metadata.uid} {.metadata.resourceVersion}' 2>/dev/null || true)
+    if [ -z "$cur" ]; then
+      why="Secret $ns/$sn not readable"
+    elif [ "$cur" != "$rec" ]; then
+      why="Secret $ns/$sn changed since the run (recreated or rotated)"
+    else
+      v=$(kubectl -n "$ns" get secret "$sn" --request-timeout=15s -o 'jsonpath={.data.AWS_SECRET_ACCESS_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)
+      [ -n "$v" ] || why="Secret $ns/$sn has no AWS_SECRET_ACCESS_KEY"
+    fi
   fi
   if [ -n "$v" ]; then
     add_secret "AWS_SECRET_ACCESS_KEY (Secret $ns/$sn)" "$v"
-  elif [ "$EXPLICIT_S3" = 0 ]; then
-    UNSCANNED+=("${d#"$STAGE/"}")
+  else
+    UNRESOLVED+=("${d#"$STAGE/"}: $why")
+    case " $UNRESOLVED_IDS " in *" ${ns:-?}/${sn:-?} "*) ;; *) UNRESOLVED_IDS="$UNRESOLVED_IDS ${ns:-?}/${sn:-?}" ;; esac
   fi
 done < <(find "$STAGE" -type f -name params.env | LC_ALL=C sort)
+# A secret given on the package.sh command line (not from the environment) covers the unresolved runs only when
+# they all used the same Secret: one value cannot stand for several different Secrets.
+if [ "${#UNRESOLVED[@]}" -gt 0 ]; then
+  n_ids=$(wc -w <<< "$UNRESOLVED_IDS")
+  if [ "$ARG_S3_SECRET" = 1 ] && [ "$n_ids" -eq 1 ]; then
+    for u in "${UNRESOLVED[@]}"; do warn "S3 run scanned with the secret given on the command line: $u"; done
+  else
+    UNSCANNED=("${UNRESOLVED[@]}")
+  fi
+fi
 if [ "${#UNSCANNED[@]}" -gt 0 ]; then
   for u in "${UNSCANNED[@]}"; do warn "S3 run without a known secret value to scan for: $u"; done
   if [ "${ALLOW_UNSCANNED:-0}" = 1 ]; then
     warn "${#UNSCANNED[@]} S3 run(s) were not scanned for their literal secret (ALLOW_UNSCANNED=1); only the generic patterns were checked"
   else
-    die "${#UNSCANNED[@]} S3 run(s) whose secret value is unknown (Secret not recorded or not readable with kubectl). Pass S3_SECRET_KEY=<secret> (it is only used for the scan), or ALLOW_UNSCANNED=1 to bundle without the literal scan"
+    die "${#UNSCANNED[@]} S3 run(s) whose secret value is unknown (see above). Pass S3_SECRET_KEY=<secret> on the command line (only used for the scan; one value covers runs of one Secret only), or ALLOW_UNSCANNED=1 to bundle without the literal scan"
   fi
 fi
 # every secret is also searched in its shell-escaped (%q) and JSON-escaped forms

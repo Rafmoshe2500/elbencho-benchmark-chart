@@ -21,6 +21,12 @@ write_env_json() {
   local pod_map nodes_raw uniq_nodes sc_raw pvc_raw pv_raw
   local mfile="$RUN_DIR/.env-mounts" sfile="$RUN_DIR/.env-skew"
   local idx i p pids=() mounts_total=0
+  # S3: the identity (not the value) of the Secret this run used, so package.sh can tell whether the Secret it reads
+  # later to scan for leaks is still the same one (not recreated / rotated since)
+  if [ "$FAMILY" = s3 ] && [ -n "${S3_SECRET_NAME:-}" ]; then
+    kubectl -n "$NAMESPACE" get secret "$S3_SECRET_NAME" --request-timeout=15s \
+      -o 'jsonpath={.metadata.uid} {.metadata.resourceVersion}' > "$RUN_DIR/s3-secret.id" 2>/dev/null || rm -f "$RUN_DIR/s3-secret.id"
+  fi
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   git_sha=unknown
   if command -v git >/dev/null 2>&1; then
