@@ -24,7 +24,9 @@ benchmarks/
 ├── deploy.sh                        only deploy the daemons, for elbencho runs by hand
 ├── cleanup.sh                       remove deployments / PVCs
 ├── profiles/                        named run profiles (quick.env, standard.env, research.env)
-├── lib/                             engine (run.sh), wrap.sh, params.txt, profile/plan/help helpers, tests-*.sh
+├── lib/                             entry point (run.sh), wrap.sh, params.txt, and sourced modules:
+│                                    profile, plan, help, params, summary, sweeps, deploy, exec,
+│                                    metrics, dataset, provenance, tests-{file,block,s3,ai}.sh
 └── results/                         created on first run (git-ignored)
 ```
 
