@@ -1280,10 +1280,27 @@ eb_cmd() {
 # (label, result files, live output). The S3 keys show as $ELBENCHO_S3 (names only, never values), so the
 # line can be pasted as it is into the controller pod.
 eb_show() {
-  local c=$1 s3='$ELBENCHO_S3'
+  local c=$1 s3='$ELBENCHO_S3' sv val
   [ -n "$S3_AUTH" ] && c=${c/"$S3_AUTH"/$s3}
   c=${c/" $LIVE_FLAGS "/ }
-  printf '%s\n' "$c" | sed -E 's/ --(label|csvfile|resfile|livecsv|liveint) [^ ]+//g; s/ --svcminmax//; s/ +/ /g; s/ $//'
+  c=$(printf '%s\n' "$c" | sed -E 's/ --(label|csvfile|resfile|livecsv|liveint) [^ ]+//g; s/ --svcminmax//; s/(--s3secret)([ =])("[^"]*"|'\''[^'\'']*'\''|[^ ]+)/\1\2<REDACTED>/g; s/ +/ /g; s/ $//')
+  for sv in S3_SECRET_KEY AWS_SECRET_ACCESS_KEY PROM_TOKEN; do
+    val=${!sv:-}
+    if [ "${#val}" -ge 4 ]; then c=${c//"$val"/<REDACTED>}; fi
+  done
+  printf '%s\n' "$c"
+}
+eb_record() {   # eb_record <phase-name> <shown-cmd>
+  local name=$1 cmd=$2 cf="$RUN_DIR/commands.sh"
+  if [ ! -f "$cf" ]; then
+    {
+      echo "#!/usr/bin/env bash"
+      echo "# elbencho commands shown for $PROTO $TEST-$TNAME ($RUN_ID)"
+      echo "# Run inside controller pod $CTL (with ELBENCHO_HOSTS and, for S3, ELBENCHO_S3 set)."
+    } > "$cf"
+    chmod +x "$cf" 2>/dev/null || true
+  fi
+  printf '# phase: %s (%s)\n%s\n' "$name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cmd" >> "$cf"
 }
 # WARMUP: before a timed measured phase (--timelimit + --infloop), the same command runs WARMUP s unmeasured.
 # The storage leaves its idle state (empty write cache, cold read cache, sleeping CPUs, a cold S3 connection pool)
@@ -1366,8 +1383,11 @@ eb() {
   if [ "$measured" = 1 ] && [ "$WARMUP" -gt 0 ] && [[ " $* " == *" --timelimit "* && " $* " == *" --infloop "* ]]; then
     eb_warmup "$name" "$measured" "$hv" "$@" || return $?
   fi
+  local shown
   cmd=$(eb_cmd "$name" "$measured" "$hv" "$@")
-  log "phase '$name': $(eb_show "$cmd")"
+  shown=$(eb_show "$cmd")
+  log "phase '$name': $shown"
+  eb_record "$name" "$shown"
   if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_begin elbencho; fi
   ctl_run "$cmd" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
   if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_end "$name"; fi
@@ -1411,8 +1431,12 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     run_cooldown "$na"
     LAST_PHASE_WROTE=0
   fi
-  log "phase '$na': $(eb_show "$a")"
-  log "phase '$nb': $(eb_show "$b")"
+  local sa sb
+  sa=$(eb_show "$a"); sb=$(eb_show "$b")
+  log "phase '$na': $sa"
+  eb_record "$na" "$sa"
+  log "phase '$nb': $sb"
+  eb_record "$nb" "$sb"
   pre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' \
         "$REMOTE_DIR" "$na" "$nb" "$a" "$b" "$PAIR_SH")
   if [ "$delay" = auto ]; then
