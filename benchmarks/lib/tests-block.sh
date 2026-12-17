@@ -18,15 +18,119 @@ SHARE=""; [ "$LAYOUT" = multi ] && SHARE="--nosvcshare"
 SIZE=(); [ -n "$DEV_SIZE" ] && SIZE=(-s "$DEV_SIZE")   # DEV_SIZE is set by size_dataset (run.sh) from DATASET_SIZE
 TIMED=(--timelimit "$DURATION" --infloop)
 
+block_pvc_uids() {
+  if [ "$LAYOUT" = single ]; then
+    local uid
+    uid=$($K get "pvc/$FULL" -o jsonpath='{.metadata.uid}' 2>/dev/null | tr -d '\r' || true)
+    if [ -n "$uid" ]; then echo "single=$uid"; fi
+    return 0
+  fi
+  local vname
+  vname=$($K get "statefulset/$FULL" -o jsonpath='{.spec.volumeClaimTemplates[0].metadata.name}' 2>/dev/null | tr -d '\r' || true)
+  : "${vname:=elbencho-storage}"
+  { $K get pvc -l "app.kubernetes.io/instance=$REL" --no-headers -o 'custom-columns=N:.metadata.name,U:.metadata.uid' 2>/dev/null | tr -d '\r' \
+    | awk -v pfx="$vname-$FULL-" -v n="$PODS" '
+        index($1, pfx) == 1 {
+          idx = substr($1, length(pfx) + 1)
+          if (idx ~ /^[0-9]+$/ && idx + 0 < n && $2 != "" && $2 != "<none>") print idx + 0, idx "=" $2
+        }' | sort -n | awk '{ printf "%s%s", (NR > 1 ? "," : ""), $2 } END { if (NR) printf "\n" }'; } || true
+}
+
+verify_dataset_block() {
+  local saved cur mismatch want idx i p pids=() err="$RUN_DIR/.ds-verify-err"
+  saved=$(ds_get dataset-pvc-uids | tr -d '\r')
+  if [ -z "$saved" ]; then
+    DS_VERIFY_ERR="no PVC UIDs recorded in dataset marker"
+    return 1
+  fi
+  cur=$(block_pvc_uids)
+  if [ -z "$cur" ]; then
+    DS_VERIFY_ERR="could not read current PVC UIDs"
+    return 1
+  fi
+  mismatch=$(awk -v saved="$saved" -v cur="$cur" -v layout="$LAYOUT" -v pods="$PODS" '
+    BEGIN {
+      ns = split(saved, sa, ",")
+      for (i = 1; i <= ns; i++) { split(sa[i], kv, "="); if (kv[1] != "") s[kv[1]] = kv[2] }
+      nc = split(cur, ca, ",")
+      for (i = 1; i <= nc; i++) { split(ca[i], kv, "="); if (kv[1] != "") c[kv[1]] = kv[2] }
+      if (layout == "single") {
+        if (c["single"] == "") { print "shared PVC UID missing"; exit }
+        if (s["single"] != c["single"]) { print "shared PVC UID changed (" s["single"] " -> " c["single"] ")"; exit }
+        exit
+      }
+      for (i = 0; i < pods + 0; i++) {
+        k = i ""
+        if (!(k in c) || c[k] == "") { print "pod " i " PVC UID missing"; exit }
+        if (!(k in s) || s[k] == "") { print "pod " i " PVC UID not recorded in marker"; exit }
+        if (s[k] != c[k]) { print "pod " i " PVC UID changed (" s[k] " -> " c[k] ")"; exit }
+      }
+    }')
+  if [ -n "$mismatch" ]; then
+    DS_VERIFY_ERR="$mismatch"
+    return 1
+  fi
+  want=$(to_bytes "${DEV_SIZE:-$PVC_SIZE}")
+  : > "$err"
+  if [ "$LAYOUT" = single ]; then
+    idx=0
+  else
+    idx=$(sample_pod_indices "$PODS" 32)
+  fi
+  for i in $idx; do
+    {
+      local out
+      out=$($K exec --request-timeout=15s "$FULL-$i" -c elbencho -- bash -c \
+        'if command -v blockdev >/dev/null 2>&1; then blockdev --getsize64 /dev/elbencho 2>/dev/null || echo ERR; else echo NOBLOCKDEV; fi' \
+        </dev/null 2>/dev/null | tr -d '\r') || out=EXECERR
+      if [ "$out" = NOBLOCKDEV ]; then
+        :
+      elif ! [[ $out =~ ^[0-9]+$ ]]; then
+        echo "$FULL-$i: blockdev --getsize64 $DEV failed ($out)" >> "$err"
+      elif [ "$out" -lt "$want" ]; then
+        echo "$FULL-$i: $DEV is $out bytes, smaller than expected $want bytes" >> "$err"
+      fi
+    } &
+    pids+=($!)
+    if [ "${#pids[@]}" -ge 16 ]; then
+      for p in "${pids[@]}"; do wait "$p" || true; done
+      pids=()
+      if [ -s "$err" ]; then break; fi
+    fi
+  done
+  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || true; done
+  if [ -s "$err" ]; then
+    DS_VERIFY_ERR=$(head -1 "$err")
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  return 0
+}
+
 prepare() {
   # Fill the device once: reads from never-written (thin) blocks are unrealistically fast.
-  local sig="dev=${DEV_SIZE:-full}"
+  local sig="dev=${DEV_SIZE:-full}" do_prep=0 uids
   if need_prepare_pods dataset "$sig"; then
+    do_prep=1
+  elif [ "$PREPARE" = never ]; then
+    log "PREPARE=never: skipping device preconditioning ($sig)"
+  elif ! verify_dataset_block; then
+    warn "device validation failed ($DS_VERIFY_ERR) - preparing again"
+    do_prep=1
+  else
+    log "device already preconditioned and verified ($sig) - skipping (PREPARE=always to force)"
+  fi
+  if [ "$do_prep" = 1 ]; then
     log "preconditioning: sequential write of the ${DEV_SIZE:-whole} device on every daemon"
     eb prepare 0 ELBENCHO_HOSTS -w -t "$PREP_THREADS" -b 1m --direct ${SIZE[@]+"${SIZE[@]}"} $SHARE "$DEV"
     ds_set dataset "$sig,pods=$([ "$LAYOUT" = multi ] && echo "$PODS" || echo 0)"
-  else
-    log "device already preconditioned ($sig) - skipping (PREPARE=always to force)"
+    uids=$(block_pvc_uids)
+    if [ -n "$uids" ]; then
+      ds_set_extra dataset-pvc-uids "$uids"
+    else
+      warn "could not read PVC UIDs to record in the dataset marker"
+    fi
   fi
 }
 

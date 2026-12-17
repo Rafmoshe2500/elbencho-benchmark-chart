@@ -35,17 +35,63 @@ mkbuckets() {   # always (idempotent, cheap): buckets may have been deleted outs
 # ranks are split into pods and threads (verified with elbencho 3.3-3, several buckets). So a run with fewer
 # pods/threads reads a subset of a larger dataset, and a new prepare is needed only when a run needs MORE
 # ranks than exist. Sweeps over THREADS / PODS therefore do not rewrite the dataset at every step.
-need_prepare_ranks() {   # need_prepare_ranks <kind> <signature without ranks>
+need_prepare_ranks() {   # need_prepare_ranks <kind> <signature without ranks> [want_ranks]
+  local want=${3:-$((PODS * THREADS))}
   case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
   ds_content_ok "$1" || return 0
   local cur; cur=$(ds_get "$1")
-  [ "${cur%,ranks=*}" = "$2" ] && [ "${cur##*,ranks=}" -ge $((PODS * THREADS)) ] 2>/dev/null && return 1
+  if [ "${cur%,ranks=*}" = "$2" ] && [ "${cur##*,ranks=}" -ge "$want" ] 2>/dev/null; then return 1; fi
   return 0
+}
+
+s3_bucket_for_rank() {   # s3_bucket_for_rank <rank>
+  if [ "$LAYOUT" = single ]; then
+    echo "$BUCKET_PREFIX-single"
+  else
+    echo "$BUCKET_PREFIX-$(( ($1 % BUCKETS) + 1 ))"
+  fi
+}
+
+# Cheap existence probe of one or more bucket/key paths via elbencho --stat (run via the controller).
+s3_stat_paths() {
+  local script="" p prev="" miss
+  for p in "$@"; do
+    if [ "$p" = "$prev" ]; then continue; fi
+    prev=$p
+    # Separate call per path: elbencho --stat rejects two paths in different buckets in one invocation.
+    script+=$(printf 'timeout 30 elbencho %s --hosts "${ELBENCHO_HOSTS%%%%,*}" --nolive --stat -t 1 %q >/dev/null 2>&1 || { echo %q; exit 1; }' "$S3_AUTH" "$p" "$p")$'\n'
+  done
+  if [ -z "$script" ]; then return 0; fi
+  if ! miss=$(ctl "$script" </dev/null 2>/dev/null | tr -d '\r' | tail -1); then
+    DS_VERIFY_ERR="missing or unreadable object '${miss:-$1}'"
+    return 1
+  fi
+  return 0
+}
+
+s3_verify_ranks() {   # s3_verify_ranks <prefix-with-trailing-slash> <n_obj_per_rank> <total_ranks>
+  local pfx=$1 n=$2 ranks=$3 lr lf b1 b2
+  lr=$(( ranks - 1 )); if [ "$lr" -lt 0 ]; then lr=0; fi
+  lf=$(( n - 1 )); if [ "$lf" -lt 0 ]; then lf=0; fi
+  b1=$(s3_bucket_for_rank 0)
+  b2=$(s3_bucket_for_rank "$lr")
+  s3_stat_paths "$b1/${pfx}r0/d0/r0-f0" "$b2/${pfx}r${lr}/d0/r${lr}-f${lf}"
+}
+
+s3_need_prepare_ranks() {   # s3_need_prepare_ranks <kind> <sig> <prefix> <n_obj> <ranks>
+  if need_prepare_ranks "$1" "$2" "$5"; then return 0; fi
+  if [ "$PREPARE" = never ]; then return 1; fi
+  if ! s3_verify_ranks "$3" "$4" "$5"; then
+    warn "S3 dataset '$1' validation failed ($DS_VERIFY_ERR) - preparing again"
+    return 0
+  fi
+  log "S3 dataset '$1' already prepared and verified ($2) - skipping (PREPARE=always to force)"
+  return 1
 }
 
 prepare_iops() {
   local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS"
-  if need_prepare_ranks "iops-$LAYOUT" "$sig"; then
+  if s3_need_prepare_ranks "iops-$LAYOUT" "$sig" "iops/" "$OBJECTS" "$((PODS * THREADS))"; then
     # a THREADS ladder (test 17) names its highest step, so that the small objects are written only once
     local pt=$THREADS; [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
     log "preparing $((OBJECTS*pt*PODS)) objects of $OBJ_SIZE"
@@ -57,7 +103,7 @@ prepare_iops() {
 prepare_tput() {
   local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS,b=$BS"
   local pt=$THREADS; [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
-  if need_prepare_ranks tput "$sig"; then
+  if s3_need_prepare_ranks tput "$sig" "tput/" "$OBJECTS" "$((PODS * THREADS))"; then
     log "preparing $((OBJECTS*pt*PODS)) objects of $OBJ_SIZE"
     eb prepare 0 ELBENCHO_HOSTS -w -t "$pt" -n 1 -N "$OBJECTS" -s "$OBJ_SIZE" -b "$BS" --s3objprefix tput/ "$BUCKETS_PATH"
     ds_set tput "$sig,ranks=$((PODS * pt))"
@@ -79,8 +125,21 @@ mix_test() {
     function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;return v}
     { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
     END { srand(42); for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
-  local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS"
+  local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS" do_prep=0 last_i
   if need_prepare "$prefix" "$sig"; then
+    do_prep=1
+  elif [ "$PREPARE" = never ]; then
+    :
+  else
+    last_i=$((MIX_OBJECTS - 1))
+    if ! s3_stat_paths "$BUCKETS_PATH/$prefix/r/d0/o0" "$BUCKETS_PATH/$prefix/r/d$((last_i % 100))/o$last_i"; then
+      warn "S3 dataset '$prefix' validation failed ($DS_VERIFY_ERR) - preparing again"
+      do_prep=1
+    else
+      log "S3 dataset '$prefix' already prepared and verified ($sig) - skipping (PREPARE=always to force)"
+    fi
+  fi
+  if [ "$do_prep" = 1 ]; then
     log "preparing $MIX_OBJECTS objects with sizes $BS_MIX"
     eb prepare 0 ELBENCHO_HOSTS -w -t "$THREADS" --treefile "$tree" -b "$maxb" --s3objprefix "$prefix/r/" "$BUCKETS_PATH"
     ds_set "$prefix" "$sig"
@@ -350,8 +409,7 @@ run_test() {
            # The GET phase reads all 1000 objects of every active daemon. The timed PUT phase may stop before it has
            # written them all (a slow S3 needs > DURATION for 1000 PUTs), so write them once beforehand.
            local sig="$BUCKETS_PATH,obj=$BS"
-           local cur; cur=$(ds_get lat)   # one thread per daemon here, so the marker counts daemons
-           if [ "$PREPARE" = always ] || { [ "$PREPARE" != never ] && ! { ds_content_ok lat && [ "${cur%,ranks=*}" = "$sig" ] && [ "${cur##*,ranks=}" -ge "$lp" ] 2>/dev/null; }; }; then
+           if s3_need_prepare_ranks lat "$sig" "lat/" 1000 "$lp"; then
              log "preparing $((1000 * lp)) objects of $BS for the GET phase"
              eb prepare 0 "$LAT_HOSTS" -w -t 1 -n 1 -N 1000 -s "$BS" -b "$BS" --s3objprefix lat/ "$BUCKETS_PATH"
              ds_set lat "$sig,ranks=$lp"
@@ -363,7 +421,7 @@ run_test() {
            local r=(-n 1 -N "$OBJECTS" -s "$OBJ_SIZE" --s3objprefix range/)
            local sig="$BUCKETS_PATH,obj=$OBJ_SIZE,n=$OBJECTS"
            local pt=$THREADS; [ "${PREP_MIN_THREADS:-0}" -gt "$pt" ] 2>/dev/null && pt=$PREP_MIN_THREADS
-           if need_prepare_ranks range "$sig"; then
+           if s3_need_prepare_ranks range "$sig" "range/" "$OBJECTS" "$((PODS * THREADS))"; then
              log "preparing $((OBJECTS*pt*PODS)) objects of $OBJ_SIZE"
              eb prepare 0 ELBENCHO_HOSTS -w -t "$pt" "${r[@]}" -b 16m "$BUCKETS_PATH"
              ds_set range "$sig,ranks=$((PODS * pt))"

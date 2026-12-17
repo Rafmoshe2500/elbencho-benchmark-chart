@@ -1534,7 +1534,61 @@ ds_get() { $K get "statefulset/$FULL" -o go-template="{{index .metadata.annotati
 # The data content (BLOCKVARPCT: compressible / dedupable) is part of every dataset: a second marker per kind
 # ("<kind>-content") records it, so that changing BLOCKVARPCT writes the dataset again.
 ds_set() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" "elbencho-bench/$1-content=bvp${BLOCKVARPCT:-100}" >/dev/null; }
+ds_set_extra() { $K annotate --overwrite "statefulset/$FULL" "elbencho-bench/$1=$2" >/dev/null; }
 ds_content_ok() { [ "$(ds_get "$1-content")" = "bvp${BLOCKVARPCT:-100}" ] || { [ -z "$(ds_get "$1-content")" ] && [ "${BLOCKVARPCT:-100}" = 100 ]; }; }
+# Evenly spaced pod indices 0..total-1 (at most max), always including 0 and total-1 when total > 1.
+sample_pod_indices() {
+  local total=$1 max=$2
+  if [ "$total" -le "$max" ]; then
+    seq 0 $((total - 1))
+  elif [ "$max" -le 1 ]; then
+    echo 0
+  else
+    awk -v n="$total" -v k="$max" 'BEGIN {
+      for (j = 0; j < k; j++) {
+        i = int(j * (n - 1) / (k - 1) + 0.5)
+        if (!seen[i]++) print i
+      }
+    }'
+  fi
+}
+DS_VERIFY_ERR=""
+# Check first and last file sizes on one pod (prints the mismatch reason on failure).
+verify_files_pod() {   # verify_files_pod <pod> <first> <last> <exp1_bytes> <exp2_bytes> [exact|roundup4k]
+  local pod=$1 f1=$2 f2=$3 e1=$4 e2=$5 mode=${6:-exact} cmd out s1 s2
+  if [ "$f1" = "$f2" ]; then
+    cmd=$(printf 'stat -c %%s -- %q 2>/dev/null' "$f1")
+  else
+    cmd=$(printf 'stat -c %%s -- %q %q 2>/dev/null' "$f1" "$f2")
+  fi
+  if ! out=$($K exec --request-timeout=15s "$pod" -c elbencho -- bash -c "$cmd" </dev/null 2>/dev/null | tr -d '\r'); then
+    echo "$pod: failed to stat $f1 / $f2 (missing or unreachable)"
+    return 1
+  fi
+  if [ "$f1" = "$f2" ]; then
+    s1=$out; s2=$out
+  else
+    s1=$(printf '%s\n' "$out" | sed -n '1p')
+    s2=$(printf '%s\n' "$out" | sed -n '2p')
+  fi
+  if ! [[ $s1 =~ ^[0-9]+$ ]] || ! [[ $s2 =~ ^[0-9]+$ ]]; then
+    echo "$pod: missing or unreadable file ($f1='$s1', $f2='$s2')"
+    return 1
+  fi
+  if [ "$mode" = roundup4k ]; then
+    e1=$(( (e1 + 4095) / 4096 * 4096 ))
+    e2=$(( (e2 + 4095) / 4096 * 4096 ))
+  fi
+  if [ "$s1" -ne "$e1" ]; then
+    echo "$pod: $f1 is $s1 bytes, expected $e1"
+    return 1
+  fi
+  if [ "$f1" != "$f2" ] && [ "$s2" -ne "$e2" ]; then
+    echo "$pod: $f2 is $s2 bytes, expected $e2"
+    return 1
+  fi
+  return 0
+}
 need_prepare() { # kind signature
   case "$PREPARE" in always) return 0 ;; never) return 1 ;; esac
   ds_content_ok "$1" || return 0

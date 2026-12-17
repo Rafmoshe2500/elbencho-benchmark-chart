@@ -21,16 +21,57 @@ dataset_hint() { echo "Raise DATASET_SIZE."; }
 SHARE=""; [ "$LAYOUT" = multi ] && SHARE="--nosvcshare"
 TIMED=(--timelimit "$DURATION" --infloop)
 
+verify_dataset_files() {
+  local want idx i p pids=() err="$RUN_DIR/.ds-verify-err"
+  want=$(to_bytes "$FILE_SIZE")
+  : > "$err"
+  if [ "$LAYOUT" = single ]; then
+    idx=0
+  else
+    idx=$(sample_pod_indices "$PODS" 32)
+  fi
+  for i in $idx; do
+    {
+      local msg
+      if ! msg=$(verify_files_pod "$FULL-$i" "/data/f1" "/data/f$FILES" "$want" "$want" exact); then
+        printf '%s\n' "$msg" >> "$err"
+      fi
+    } &
+    pids+=($!)
+    if [ "${#pids[@]}" -ge 16 ]; then
+      for p in "${pids[@]}"; do wait "$p" || true; done
+      pids=()
+      if [ -s "$err" ]; then break; fi
+    fi
+  done
+  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || true; done
+  if [ -s "$err" ]; then
+    DS_VERIFY_ERR=$(head -1 "$err")
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  return 0
+}
+
 prepare() {
   # multi: every daemon has its own files, so the marker records how many daemons have them; fewer daemons
   # later find their files, more daemons need a new prepare. single: one shared set, the pod count is irrelevant.
-  local sig="files=$FILES,size=$FILE_SIZE"
+  local sig="files=$FILES,size=$FILE_SIZE" do_prep=0
   if need_prepare_pods dataset "$sig"; then
-    log "preparing dataset: $FILES x $FILE_SIZE per $([ "$LAYOUT" = multi ] && echo daemon || echo 'shared volume')"
-    eb prepare 0 ELBENCHO_HOSTS -w -t "$PREP_THREADS" -s "$FILE_SIZE" -b 1m --direct $SHARE "$PATHS"
-    ds_set dataset "$sig,pods=$([ "$LAYOUT" = multi ] && echo "$PODS" || echo 0)"
+    do_prep=1
+  elif [ "$PREPARE" = never ]; then
+    log "PREPARE=never: skipping dataset prepare ($sig)"
+  elif ! verify_dataset_files; then
+    warn "dataset validation failed ($DS_VERIFY_ERR) - preparing again"
+    do_prep=1
   else
-    log "dataset already prepared ($sig) - skipping (PREPARE=always to force)"
+    log "dataset already prepared and verified ($sig) - skipping (PREPARE=always to force)"
+  fi
+  if [ "$do_prep" = 1 ]; then
+    log "preparing dataset: $FILES x $FILE_SIZE per $([ "$LAYOUT" = multi ] && echo daemon || echo 'shared volume')"
+    eb prepare 0 ELBENCHO_HOSTS -w --trunctosize -t "$PREP_THREADS" -s "$FILE_SIZE" -b 1m --direct $SHARE "$PATHS"
+    ds_set dataset "$sig,pods=$([ "$LAYOUT" = multi ] && echo "$PODS" || echo 0)"
   fi
 }
 
