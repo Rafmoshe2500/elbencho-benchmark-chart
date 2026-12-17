@@ -139,7 +139,7 @@ mark_seen_file() {
 
 is_excluded_name() {
   case "$1" in
-    job-*|pgd-tree-*.txt|train-tree.txt|tree.txt|*.tar.gz|*.tgz|*.tmp|.cpu0|.cpu1|.net0|.net1|.env-*|.ds-verify-err|.skew-warn|.pkg-tmp-*)
+    job-*|cooldown-cmd.log|pgd-tree-*.txt|train-tree.txt|tree.txt|*.tar.gz|*.tgz|*.tmp|.cpu0|.cpu1|.net0|.net1|.env-*|.ds-verify-err|.skew-warn|.pkg-tmp-*)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -331,35 +331,45 @@ while IFS= read -r f; do
   esac
 done < <(find "$STAGE" -type f | LC_ALL=C sort)
 
-# S3 runs keep the secret in a Kubernetes Secret (S3_SECRET_NAME, or <release>-s3-creds created by the runner),
+# S3 runs keep the secret in a Kubernetes Secret (existingSecret in the run's values.yaml),
 # never in the result files. To scan for it, read it from the cluster (read-only). Fail closed: an S3 bundle whose
-# secret could not be scanned for is refused unless ALLOW_UNSCANNED=1.
+# secret could not be scanned for is refused unless ALLOW_UNSCANNED=1 (checked per run: another run's secret does not count).
 S3_RUNS=0
+UNSCANNED=()
+EXPLICIT_S3=0
+if [ -n "${S3_SECRET_KEY:-}" ] || [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then EXPLICIT_S3=1; fi
 while IFS= read -r f; do
   [ -n "$f" ] || continue
-  ns=""; sn=""; rl=""; pr=""
+  ns=""; sn=""; pr=""; d=$(dirname "$f")
   while IFS= read -r line; do
     line=${line%$'\r'}
     case "$line" in
       PROTO=*) pr=${line#PROTO=} ;;
       NAMESPACE=*) ns=${line#NAMESPACE=} ;;
-      S3_SECRET_NAME=*) sn=${line#S3_SECRET_NAME=} ;;
-      REL=*) rl=${line#REL=} ;;
     esac
   done < "$f"
   [ "$pr" = s3 ] || continue
   S3_RUNS=$((S3_RUNS + 1))
-  [ -n "$sn" ] || sn="$rl-s3-creds"
+  # the Secret name the run really used: existingSecret in its rendered values.yaml (no guessing)
+  if [ -f "$d/values.yaml" ]; then
+    sn=$(awk '/^[[:space:]]*existingSecret[[:space:]]*:/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["'\''[:space:]]/, "", v); print v; exit }' "$d/values.yaml" | tr -d '\r')
+  fi
+  v=""
   if [[ $ns =~ ^[a-z0-9.-]+$ && $sn =~ ^[a-z0-9.-]+$ ]] && command -v kubectl >/dev/null 2>&1; then
     v=$(kubectl -n "$ns" get secret "$sn" --request-timeout=15s -o 'jsonpath={.data.AWS_SECRET_ACCESS_KEY}' 2>/dev/null | base64 -d 2>/dev/null || true)
+  fi
+  if [ -n "$v" ]; then
     add_secret "AWS_SECRET_ACCESS_KEY (Secret $ns/$sn)" "$v"
+  elif [ "$EXPLICIT_S3" = 0 ]; then
+    UNSCANNED+=("${d#"$STAGE/"}")
   fi
 done < <(find "$STAGE" -type f -name params.env | LC_ALL=C sort)
-if [ "$S3_RUNS" -gt 0 ] && [ "${#SECRET_VALS[@]}" -eq 0 ]; then
+if [ "${#UNSCANNED[@]}" -gt 0 ]; then
+  for u in "${UNSCANNED[@]}"; do warn "S3 run without a known secret value to scan for: $u"; done
   if [ "${ALLOW_UNSCANNED:-0}" = 1 ]; then
-    warn "the S3 secret value is unknown (no S3_SECRET_KEY / AWS_SECRET_ACCESS_KEY, Secret not readable): the literal secret scan was SKIPPED (ALLOW_UNSCANNED=1); only the generic patterns were checked"
+    warn "${#UNSCANNED[@]} S3 run(s) were not scanned for their literal secret (ALLOW_UNSCANNED=1); only the generic patterns were checked"
   else
-    die "S3 results, but the secret value to scan for is unknown (Secret not readable with kubectl). Pass S3_SECRET_KEY=<secret> (it is only used for the scan), or ALLOW_UNSCANNED=1 to bundle without the literal scan"
+    die "${#UNSCANNED[@]} S3 run(s) whose secret value is unknown (Secret not recorded or not readable with kubectl). Pass S3_SECRET_KEY=<secret> (it is only used for the scan), or ALLOW_UNSCANNED=1 to bundle without the literal scan"
   fi
 fi
 # every secret is also searched in its shell-escaped (%q) and JSON-escaped forms
@@ -369,6 +379,11 @@ for ((i = 0; i < n_sec; i++)); do
   q=$(printf '%q' "$sv"); [ "$q" = "$sv" ] || add_secret "${SECRET_NAMES[$i]} (shell-escaped)" "$q"
   j=${sv//\\/\\\\}; j=${j//\"/\\\"}; [ "$j" = "$sv" ] || add_secret "${SECRET_NAMES[$i]} (JSON-escaped)" "$j"
 done
+
+# auth headers (any scheme, optional quotes / backslashes), curl -u / --user name:secret, URL userinfo (user may be empty)
+GENERIC_LEAK_RE='(authorization|x-auth-token|x-api-key|api-key|x-amz-security-token)[\"'\'']?[[:space:]]*[:=][[:space:]]*[\"'\'']?([a-z]+[[:space:]]+)?[a-z0-9+/=._~-]{8,}'
+GENERIC_LEAK_RE+='|(^|[[:space:]"'\''])(-u|--user)[[:space:]=]+[\"'\'']*[^[:space:]:"'\'']*:[^[:space:]"'\'']+'
+GENERIC_LEAK_RE+='|://[^/[:space:]@"'\'']*:[^/[:space:]@"'\'']+@'
 
 leaks=0
 while IFS= read -r f; do
@@ -387,9 +402,9 @@ while IFS= read -r f; do
     printf '[package] SECRET LEAK: %s contains a literal --s3secret value\n' "$rel" >&2
     leaks=$((leaks + 1))
   fi
-  # generic credential patterns (e.g. in COOLDOWN_CMD output, console.log): HTTP auth headers, URL user:password@
-  if grep -Eiq -- 'authorization:[[:space:]]*(bearer|basic)[[:space:]]+[A-Za-z0-9+/=._-]{8,}|://[^/[:space:]:@"'\'']+:[^/[:space:]@"'\''$<]+@' "$f"; then
-    printf '[package] SECRET LEAK: %s contains an HTTP Authorization header or a user:password@ URL\n' "$rel" >&2
+  # generic credential patterns: auth headers (any scheme, optional quotes), curl -u / --user name:secret, URL userinfo
+  if grep -Eiq -- "$GENERIC_LEAK_RE" "$f"; then
+    printf '[package] SECRET LEAK: %s contains an auth header, a -u / --user name:secret or a user:password@ URL\n' "$rel" >&2
     leaks=$((leaks + 1))
   fi
 done < <(find "$STAGE" -type f | LC_ALL=C sort)

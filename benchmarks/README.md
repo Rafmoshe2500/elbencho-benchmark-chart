@@ -62,7 +62,7 @@ Stored as pure `KEY=VALUE` files under `benchmarks/profiles/{quick,standard,rese
 
 | Profile | `WARMUP` | `DURATION` | `REPEATS` | Extra settings |
 |---|---|---|---|---|
-| `quick` | `10` | `60` | `1` | `TESTS=sanity` (used by `run-suite.sh` when `TESTS` is not explicitly set) |
+| `quick` | `10` | `60` | `1` | `TESTS=sanity` (used by `run-suite.sh` when `TESTS` is not explicitly set), `REST=0` (no rest between tests) |
 | `standard` | `30` | `300` | `1` | matches today's default timing |
 | `research` | `60` | `600` | `3` | `COOLDOWN=60`, `CLIENT_CPU=1`, `PRECOND=steady` (**`raw-block` only** — skipped on `nfs`, `xfs` and `s3` unless explicitly passed) |
 
@@ -270,10 +270,15 @@ See "Sweeps" below for all kinds.
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_DELETE=end    # all PUT+GET first, all DELETEs at the end
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_MODE=count    # every object once per test instead of 10 min
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_RESUME=matrix-20261123-101500   # go on after an interruption
+./benchmarks/s3/18-put-get-delete-matrix.sh $S REST=1200              # rest 20 min between tests (default 10 min)
+./benchmarks/s3/18-put-get-delete-matrix.sh $S REST=0                 # no rest between tests
 ```
 Pods `1 … 1024` × threads `1 … 32` × PUT / GET / DELETE × large (1–4 MiB) and small (3–4 KiB) objects of random
 size, one CSV row per test. Columns, sizes and the storage-side latency (Prometheus or your own command):
 [s3/README.md](s3/README.md#18--put--get--delete-matrix-216-tests-one-csv).
+Between two tests the matrix rests `REST` seconds (default 600 = 10 min; not before the very first test), so the
+storage can finish the background work of the previous one (metadata updates, garbage collection, the deletes)
+before the next one is measured. `REST=0` turns it off; `PLAN=1` shows the pauses and counts them in the time.
 
 ### 10. elbencho by hand, without the test scripts
 ```bash
@@ -378,7 +383,7 @@ DETACH=1 ./benchmarks/raw-block/17-find-max.sh $B SWEEP_TEST=01   # default: sur
 ```
 See "Preconditioning (`PRECOND`, SNIA SSS PTS)" below for the `precond.txt` format and criteria.
 
-### 18. Cooldown between writes and reads (`COOLDOWN`, `COOLDOWN_CMD`)
+### 18. Cooldown between writes and reads, rest between tests (`COOLDOWN`, `COOLDOWN_CMD`, `REST`)
 ```bash
 # wait 120 s after prepare (or a preceding write phase) before starting a read phase
 ./benchmarks/raw-block/02-read-iops.sh $B PREPARE=always COOLDOWN=120
@@ -389,6 +394,10 @@ See "Preconditioning (`PRECOND`, SNIA SSS PTS)" below for the `precond.txt` form
 # poll a vendor CLI on the operator host until write cache is flushed (or 600 s timeout)
 ./benchmarks/raw-block/02-read-iops.sh $B PREPARE=always COOLDOWN=600 \
   COOLDOWN_CMD='test "$(array-cli cache-dirty-pct)" -lt 2'
+
+# run-suite.sh rests 10 min between two tests by default (REST=600, storage background work); change or turn off:
+./benchmarks/run-suite.sh raw-block $B TESTS="01 02 03" REST=300
+./benchmarks/run-suite.sh raw-block $B TESTS="01 02 03" REST=0
 ```
 
 ### 19. Pure single-stream latency on a multi-pod deployment (`LAT_PODS`)
@@ -529,7 +538,8 @@ per thread, the volume size). See "Datasets" below.
 |---|---|---|---|
 | `WARMUP` | 30 (S3 matrix 18: 0) | seconds of the same load before every timed measured phase, not measured | Gets the storage out of its idle state (empty write cache, cold read cache, idle CPUs, new S3 connections). 0 = off. Longer (120–300) for flash with large write caches |
 | `COOLDOWN` | 0 | seconds to wait between a write phase (or `prepare`/`precond`) and a following read/mixed phase (0 = off) | Lets write caches / NVRAM / SCM tiers flush asynchronously before reads start. Also applies across consecutive tests in `run-suite.sh` and `REPEATS` |
-| `COOLDOWN_CMD` | – | shell command polled on the operator host during `COOLDOWN` until it exits 0 or `COOLDOWN` times out (requires `COOLDOWN > 0`). Not saved in the results (it may hold credentials): `params.env` / `env.json` keep only `COOLDOWN_CMD_SHA256` | Gets `PROTO`, `TEST`, `PREV_PHASE`, `NEXT_PHASE`, `PODS`, `NAMESPACE`, `REL`, `STORAGE_CLASS`, `NFS_SERVER`, `S3_ENDPOINT`. Stops waiting early once the array reports idle/drained |
+| `COOLDOWN_CMD` | – | shell command polled on the operator host during `COOLDOWN` until it exits 0 or `COOLDOWN` times out (requires `COOLDOWN > 0`). Not saved in the results (it may hold credentials): `params.env` / `env.json` only record `COOLDOWN_CMD_SET=1`; its output goes to `cooldown-cmd.log`, which `package.sh` never bundles | Gets `PROTO`, `TEST`, `PREV_PHASE`, `NEXT_PHASE`, `PODS`, `NAMESPACE`, `REL`, `STORAGE_CLASS`, `NFS_SERVER`, `S3_ENDPOINT`. Stops waiting early once the array reports idle/drained |
+| `REST` | 600 (test 18, `run-suite.sh`; `PROFILE=quick`: 0) | seconds to pause between two tests: before every measured PUT / GET / DELETE of test 18 except the first, and between the tests of `run-suite.sh` (0 = off) | Lets the storage finish the background work of the previous test (metadata, garbage collection, deletes, dedup) before the next one is measured. `PLAN=1` shows the pauses and adds them to the time |
 | `SKEW_MAX_PCT` | 125 | `PODS > 1`: warn when fastest/slowest daemon IOPS (`--svcminmax`) exceeds this % (125 = 1.25×) | Catches straggler nodes, uneven placement, or noisy neighbours. Must be ≥ 100 |
 | `REPEATS` | 1 | the measured part runs N times (the dataset is prepared once) | Prints median / min / max and the spread (CoV) between the runs. 3 = enough to see whether one number can be trusted. Works for single tests and for every step of 12 / 17. The deployment stays between the runs (`KEEP=0` removes it once, after the last run); `PREPARE=always` prepares before the first run only |
 | `STEADY_COV` | 10 | % variation of the per-interval rate inside a phase above which it is `unsteady` | Lower = stricter. Also the limit for the spread between `REPEATS` |

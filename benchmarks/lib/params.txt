@@ -65,7 +65,8 @@ WRITE_MODE|overwrite|dataset|Write tests (03 file, 01/03/09 S3): overwrite exist
 # measurement quality
 WARMUP|30 (test 18: 0)|measurement quality|Seconds of unmeasured load before each timed measured phase (0 = off)
 COOLDOWN|0|measurement quality|Seconds to wait between a write/prepare phase and a following read/mixed phase (0 = off)
-COOLDOWN_CMD|-|measurement quality|Host command polled until exit 0 or COOLDOWN timeout (requires COOLDOWN > 0); only its SHA-256 is saved (params.env / env.json)
+COOLDOWN_CMD|-|measurement quality|Host command polled until exit 0 or COOLDOWN timeout (requires COOLDOWN > 0); not saved in the results (only COOLDOWN_CMD_SET=1); its output goes to cooldown-cmd.log (never packaged)
+REST|600 (test 18, run-suite.sh; quick: 0)|measurement quality|Seconds to pause between two tests so the storage can finish background work (metadata, GC, deletes): before every measured PUT / GET / DELETE of test 18 except the first, and between the tests of run-suite.sh (0 = off)
 REPEATS|1|measurement quality|Run measured part N times (tests 01-11, 16, sweeps 12/17); report median/min/max/CoV
 STEADY_COV|10|measurement quality|Mark phase unsteady when per-interval rate CoV exceeds this % (also REPEATS spread)
 STEADY_DRIFT|10|measurement quality|Mark phase unsteady when last-vs-first third drift exceeds this %

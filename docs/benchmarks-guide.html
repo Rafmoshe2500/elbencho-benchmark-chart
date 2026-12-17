@@ -300,7 +300,7 @@ S="S3_ENDPOINT=http://s3-1:9000,http://s3-2:9000 S3_SECRET_NAME=s3-creds"
     <div class="tbl"><table>
       <thead><tr><th>פרופיל</th><th><code>WARMUP</code></th><th><code>DURATION</code></th><th><code>REPEATS</code></th><th>הגדרות נוספות</th></tr></thead>
       <tbody>
-        <tr><td class="k">quick</td><td class="k">10</td><td class="k">60</td><td class="k">1</td><td><code>TESTS=sanity</code> (משמש את <code>run-suite.sh</code> כש-<code>TESTS</code> לא הוגדר במפורש)</td></tr>
+        <tr><td class="k">quick</td><td class="k">10</td><td class="k">60</td><td class="k">1</td><td><code>REST=0</code> (ללא מנוחה בין בדיקות), <code>TESTS=sanity</code> (משמש את <code>run-suite.sh</code> כש-<code>TESTS</code> לא הוגדר במפורש)</td></tr>
         <tr><td class="k">standard</td><td class="k">30</td><td class="k">300</td><td class="k">1</td><td>תואם לתזמון ברירת המחדל הרגיל</td></tr>
         <tr><td class="k">research</td><td class="k">60</td><td class="k">600</td><td class="k">3</td><td><code>COOLDOWN=60</code>, <code>CLIENT_CPU=1</code>, <code>PRECOND=steady</code> (<b>ב-<code>raw-block</code> בלבד</b> — מדולג ב-<code>nfs</code>, <code>xfs</code> ו-<code>s3</code> אלא אם הועבר במפורש)</td></tr>
       </tbody>
@@ -553,6 +553,7 @@ Estimated total time: 39m to 59m (2340s..3540s) + deploy/overhead</pre></div>
         <tr><td class="k">DURATION</td><td class="k">300 (בדיקה 18: 600)</td><td>שניות לכל שלב נמדד מתוזמן (5 דקות). גם כל צעד ב-sweep וב-find-max</td></tr>
         <tr><td class="k">WARMUP</td><td class="k">30 (בדיקה 18: 0)</td><td>שניות של עומס לא נמדד לפני כל שלב מתוזמן (אותה פקודה). <code>0</code> = כבוי</td></tr>
         <tr><td class="k">COOLDOWN / COOLDOWN_CMD</td><td class="k">0 / –</td><td>שניות המתנה בין כתיבה/<code>prepare</code> לקריאה/תמהיל הבאים. <code>COOLDOWN_CMD</code>: פקודה מקומית שנדגמת עד קוד 0 או timeout (דורש <code>COOLDOWN &gt; 0</code>)</td></tr>
+        <tr><td class="k">REST</td><td class="k">600 (quick: 0)</td><td>שניות מנוחה בין שתי בדיקות, כדי שהמערך יסיים עבודת רקע (metadata, GC, מחיקות) של הבדיקה הקודמת: לפני כל PUT / GET / DELETE נמדד בבדיקה 18 (חוץ מהראשון), ובין הבדיקות של <code>run-suite.sh</code>. <code>REST=0</code> מבטל</td></tr>
         <tr><td class="k">REPEATS / REPEAT_ID</td><td class="k">1 / אוטומטי</td><td>הרצת החלק הנמדד N פעמים (בדיקות <code>01–11</code>, <code>16</code> ו-sweeps <code>12</code>/<code>17</code>; הכנת הנתונים רצה פעם אחת) עם חציון/min/max/CoV</td></tr>
         <tr><td class="k">STEADY_COV / STEADY_DRIFT</td><td class="k">10 / 10</td><td>ספי <code>%</code> שמעליהם שלב מסומן <code>unsteady</code> (שונות בין דגימות / סחף בין השליש האחרון לראשון)</td></tr>
         <tr><td class="k">SKEW_MAX_PCT</td><td class="k">125</td><td>כש-<code>PODS &gt; 1</code>: אזהרה כש-<code>max/min × 100</code> של IOPS בין daemons עובר אחוז זה (<code>125</code> = <code>1.25x</code>; חייב להיות <code>&ge; 100</code>)</td></tr>
@@ -635,6 +636,7 @@ read-iops     3      412000  405100  415800    1.3        1609    0.62    1.90  
 
     <h3 class="subh">5. קירור בין כתיבה לקריאה (<code>COOLDOWN</code>, <code>COOLDOWN_CMD</code>)</h3>
     <p>מערכי אחסון סופגים כתיבות ב-DRAM/NVRAM או בשכבת SCM/SLC מהירה ופורקים אותן ברקע (destage). קריאה מיד אחרי <code>prepare</code> או כתיבה עלולה להימדד מהשכבה המהירה או להתנגש עם הפריקה. <code>COOLDOWN=&lt;שניות&gt;</code> ממתין בין כל שלב כתיבה (או <code>prepare</code>/<code>precond</code>) לשלב קריאה או תמהיל הבא — בתוך ריצה אחת (למשל <code>prepare</code> → <code>read-iops</code>, ב-S3 <code>lat-put</code> → <code>lat-get</code>, <code>ckpt</code> → <code>restore</code>), בין <code>REPEATS</code>, ובין בדיקות עוקבות ב-<code>run-suite.sh</code>.</p>
+    <p><b>מנוחה בין בדיקות (<code>REST</code>):</b> בבדיקה 18 (מטריצת S3) וב-<code>run-suite.sh</code> יש כברירת מחדל מנוחה של 10 דקות (<code>REST=600</code>) בין בדיקה לבדיקה (לא לפני הראשונה), כדי לתת למערך להשלים טיפול ב-metadata, GC ומחיקות של הבדיקה הקודמת. <code>REST=1200</code> משנה את הזמן, <code>REST=0</code> מבטל; <code>PLAN=1</code> מציג את ההפסקות ומוסיף אותן להערכת הזמן. <code>PROFILE=quick</code> קובע <code>REST=0</code>.</p>
     <p>עם <code>COOLDOWN_CMD</code> (דורש <code>COOLDOWN &gt; 0</code>) הפקודה רצה על מחשב המפעיל כל 5 שנ' (או שנייה אם <code>COOLDOWN &le; 10</code>) עד שהיא מחזירה קוד <code>0</code> או עד ה-timeout. היא מקבלת את משתני הסביבה <code>PROTO</code>, <code>TEST</code>, <code>PREV_PHASE</code>, <code>NEXT_PHASE</code>, <code>PODS</code>, <code>NAMESPACE</code>, <code>REL</code>, <code>STORAGE_CLASS</code>, <code>NFS_SERVER</code>, <code>S3_ENDPOINT</code>.</p>
 <div class="code"><button class="copy" type="button">העתק</button><pre>./benchmarks/raw-block/02-read-iops.sh $B PREPARE=always COOLDOWN=120
 ./benchmarks/run-suite.sh raw-block $B TESTS="01 02" PODS=4 COOLDOWN=120

@@ -122,7 +122,7 @@ run_cooldown() {   # run_cooldown <next-phase-name>
       if PROTO="$PROTO" TEST="$TEST" PREV_PHASE="$prev" NEXT_PHASE="$next" \
          PODS="$PODS" NAMESPACE="$NAMESPACE" REL="$REL" \
          STORAGE_CLASS="${STORAGE_CLASS:-}" NFS_SERVER="${NFS_SERVER:-}" S3_ENDPOINT="${S3_ENDPOINT:-}" \
-         bash -c "$COOLDOWN_CMD" </dev/null >> "$RUN_DIR/console.log" 2>&1; then
+         bash -c "$COOLDOWN_CMD" </dev/null >> "$RUN_DIR/cooldown-cmd.log" 2>&1; then
         now=$(date +%s); elapsed=$(( now - t0 ))
         status=ready
         log "cooldown: COOLDOWN_CMD exited 0 after ${elapsed}s (before '$next')"
@@ -146,6 +146,17 @@ eb() {
   shift 3
   if phase_args_has read "$@"; then is_rd=1; fi
   if phase_args_has write "$@"; then is_wr=1; fi
+  # REST (S3 test 18): a pause before every measured PUT / GET / DELETE except the very first one of the matrix
+  # (REST_SKIP_FIRST=1 is passed to the first cell), so the storage can finish the work of the previous operation
+  if [ "$TEST" = pgd ] && [ "$measured" = 1 ] && [ "${REST:-0}" -gt 0 ] && { [ "${EB_RAN:-0}" = 1 ] || [ "${REST_SKIP_FIRST:-0}" != 1 ]; }; then
+    if [ "${PLAN:-0}" = 1 ]; then
+      plan_record_step rest rest "$REST" "$REST" "${REST}s" "pause before '$name' (REST=$REST; REST=0 = off)" meas
+    else
+      rest_pause "$REST" "'$name'"
+    fi
+  fi
+  # only data phases count (mkbucket is not one: the first PUT of the matrix still starts without a pause)
+  if [ "$measured" = 1 ] || [ "$is_wr" = 1 ] || [ "$is_rd" = 1 ]; then EB_RAN=1; fi
   if [ "${PLAN:-0}" = 1 ]; then
     local bucket
     bucket=$([ "$measured" = 1 ] && echo meas || echo prep)

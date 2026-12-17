@@ -6,6 +6,8 @@
 # Default TESTS: profile's TESTS if set (e.g. PROFILE=quick -> sanity), else all (01..11, +16 on s3;
 # sweeps 12/17, AI tests 14/15, the S3 matrix 18 and the latency curve 19 run on their own unless named).
 # CONTINUE=1: go on with the next test after a failed one.
+# REST=600 (default): pause this many seconds between two tests so the storage can finish the previous one
+# (metadata, garbage collection, deletes); REST=0 = off. PROFILE=quick sets REST=0.
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 BENCH_DIR=$D
@@ -26,12 +28,14 @@ fi
 TESTS=${TESTS:-}
 PROFILE=${PROFILE:-}
 PLAN=${PLAN:-0}
+REST=${REST:-}
 args=()
 for kv in "$@"; do
   case $kv in
     TESTS=*) TESTS=${kv#TESTS=} ;;
     CONTINUE=*) CONTINUE=${kv#CONTINUE=} ;;
     PROFILE=*) PROFILE=${kv#PROFILE=}; args+=("$kv") ;;
+    REST=*) REST=${kv#REST=}; args+=("$kv") ;;   # also reaches the children (S3 test 18 rests between its tests)
     PLAN=*) PLAN=${kv#PLAN=} ;;
     *) args+=("$kv") ;;
   esac
@@ -43,6 +47,11 @@ source "$D/lib/profile.sh"
 if [ -n "$PROFILE" ]; then
   load_profile suite "$PROFILE" || exit 1
 fi
+# REST: pause between two tests of the suite so the storage can finish the previous one (metadata, GC, deletes)
+: "${REST:=600}"
+# shellcheck source=benchmarks/lib/rest.sh
+source "$D/lib/rest.sh"
+rest_check "$REST"
 
 # Collect available NN-name.sh wrappers for this protocol in deterministic order.
 AVAIL_NUMS=()
@@ -182,8 +191,12 @@ if [ "$PLAN" = 1 ]; then
   done
   IFS='|' read -r pmin pmax mmin mmax put mut <<< "$(plan_sum_file "$_PLAN_SUITE_TF")"
   tut=$(plan_merge_csv "$put" "$mut")
+  nrest=$(( ${#RESOLVED_NUMS[@]} - 1 )); rest_s=$((nrest * REST))
   echo
-  echo "Estimated suite total time: $(plan_fmt_est $((pmin + mmin)) $((pmax + mmax)) "$tut")"
+  if [ "$REST" -gt 0 ] && [ "$nrest" -gt 0 ]; then
+    echo "Rest between tests: ${REST}s x $nrest = $(awk -v s="$rest_s" 'BEGIN { printf "%.1f h", s / 3600 }') (REST=0 = off)"
+  fi
+  echo "Estimated suite total time: $(plan_fmt_est $((pmin + mmin + rest_s)) $((pmax + mmax + rest_s)) "$tut")"
   echo "PLAN=1: plan only, nothing was run."
   if [ -n "$failed" ]; then
     echo "FAILED plan for tests:$failed" >&2
@@ -194,7 +207,10 @@ fi
 
 failed=""
 prev_wrote=0; prev_name=""
+first=1
 for t in "${RESOLVED_NUMS[@]}"; do
+  if [ "$first" = 0 ]; then rest_pause "$REST" "$P test $t"; fi
+  first=0
   echo; echo "================= $P test $t ================="
   if ! env PREV_PHASE_WROTE="$prev_wrote" PREV_PHASE_NAME="$prev_name" "$D/lib/run.sh" "$P" "$t" ${args[@]+"${args[@]}"}; then
     failed="$failed $t"

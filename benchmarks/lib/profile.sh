@@ -68,9 +68,9 @@ load_profile() {
       continue
     fi
     if [ "$scope" = suite ]; then
-      if [ "$k" = TESTS ]; then
-        if [ -z "${TESTS:-}" ]; then
-          TESTS=$v
+      if [ "$k" = TESTS ] || [ "$k" = REST ]; then
+        if [ -z "${!k:-}" ]; then
+          printf -v "$k" '%s' "$v"
           applied+=("$k=$v")
         else
           overridden+=("$k")

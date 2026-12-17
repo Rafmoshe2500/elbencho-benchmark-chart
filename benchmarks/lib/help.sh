@@ -177,7 +177,7 @@ help_suite() {   # help_suite <basic|adv> [proto]
   echo
   echo "Key parameters:"
   echo "  NAME                   DEFAULT                      DESCRIPTION"
-  help_print_names "TESTS PROFILE PLAN CONTINUE PODS DATASET_SIZE DURATION WARMUP REPEATS COOLDOWN PREPARE KEEP"
+  help_print_names "TESTS PROFILE PLAN CONTINUE REST PODS DATASET_SIZE DURATION WARMUP REPEATS COOLDOWN PREPARE KEEP"
   echo
   echo "TESTS aliases: all (01..11, +16 on s3), sanity (01 02 03 04 10), iops, bw, throughput, latency (10), mixed."
   echo "Also accepts numbers (01 02), wrapper names (read-iops), and globs (\"read-*\", \"*read*\", \"ai-*\")."

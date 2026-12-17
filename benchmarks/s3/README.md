@@ -226,6 +226,7 @@ Runs every combination of
 | operation | PUT, GET, DELETE | – |
 | delete order | after each cell (`MATRIX_DELETE=per-cell`) | `MATRIX_DELETE=end` (all PUT + GET first, all DELETE at the end) |
 | length of every test | 10 minutes (`MATRIX_MODE=time`, `DURATION=600`) | `DURATION=300`, or `MATRIX_MODE=count` |
+| rest between two tests | 10 minutes (`REST=600`; not before the first test), so the storage can finish metadata / GC / delete work of the previous test | `REST=300`, or `REST=0` (off) |
 
 = 6 × 6 × 2 cells × 3 operations = **216 tests in a row**, and writes one row per test to
 `benchmarks/results/matrix-<date>.csv` (plus a table in `matrix-<date>.txt`).
@@ -276,6 +277,7 @@ treefile is ~7 MiB per pod.
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S                                 # all 216 tests, 10 min each
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_DELETE=end               # all PUT+GET first, all DELETEs at the end
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S DURATION=300                    # 5 min each
+./benchmarks/s3/18-put-get-delete-matrix.sh $S REST=1200                       # rest 20 min between tests (default 10 min, REST=0 = off)
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_MODE=count               # every object once per test, no time limit
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PODS="1 4 16" MATRIX_THREADS="1 4 16"   # a smaller grid
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_SMALL_OBJS=200 MATRIX_LARGE_MAX=20000   # longer small / shorter large phases
