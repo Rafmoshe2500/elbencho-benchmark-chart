@@ -147,6 +147,7 @@ command -v helm >/dev/null || die "helm not found"
 : "${KEEP:=1}"                 # 1 = keep the deployment for the next test (see cleanup.sh)
 : "${LIVE:=1}"                 # 1 = live progress lines during the run
 : "${LAT:=1}"                  # 1 = latency + percentiles (p99, p99.9, p99.99)
+: "${LAT_PODS:=1}"             # test 10 (QD1 latency): run on the first N daemons only (all = every daemon)
 : "${EXTRA_ARGS:=}"            # extra elbencho args for the measured phases
 # Measurement quality (see README "Methodology"):
 : "${WARMUP:=}"                # s of unmeasured load before every timed measured phase (same args). Default 30, 0 for test 18
@@ -498,6 +499,7 @@ for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/nul
 [ "$REPEATS" -ge 1 ] || die "REPEATS must be >= 1"
 [[ $NET_MAX_PCT =~ ^[0-9]+$ ]] && [ "$NET_MAX_PCT" -ge 1 ] && [ "$NET_MAX_PCT" -le 100 ] || die "NET_MAX_PCT must be a whole percent 1..100, got '$NET_MAX_PCT'"
 [ -z "$NET_GBPS" ] || [[ $NET_GBPS =~ ^[0-9]+([.][0-9]+)?$ ]] || die "NET_GBPS must be a number of Gbit/s (e.g. 25), got '$NET_GBPS'"
+[[ $LAT_PODS == all ]] || [[ $LAT_PODS =~ ^[1-9][0-9]*$ ]] || die "LAT_PODS must be a positive integer or 'all', got '$LAT_PODS'"
 
 # Child runs (REPEATS, the steps of 12 / 17, the points of 19) keep the deployment: KEEP=0 removes it once, after
 # the last child; PREPARE=always prepares before the first child only.
@@ -889,6 +891,30 @@ resolve_auto() {
   fi
 }
 resolve_auto
+if [ "$LAT_PODS" = all ]; then
+  LAT_EFF_PODS=$PODS
+elif [ "$LAT_PODS" -gt "$PODS" ]; then
+  if [ "$TEST" = 10 ]; then
+    warn "LAT_PODS=$LAT_PODS exceeds PODS=$PODS - using all $PODS daemon(s)"
+  fi
+  LAT_EFF_PODS=$PODS
+else
+  LAT_EFF_PODS=$LAT_PODS
+fi
+if [ "$LAT_EFF_PODS" -lt "$PODS" ]; then
+  LAT_HOSTS="ELBENCHO_HOSTS:$LAT_EFF_PODS"
+else
+  LAT_HOSTS="ELBENCHO_HOSTS"
+fi
+lat_log() {
+  if [ "$LAT_PODS" = all ]; then
+    log "test 10 (latency): using all $PODS daemon(s) (LAT_PODS=all)"
+  elif [ "$LAT_EFF_PODS" -lt "$PODS" ]; then
+    log "test 10 (latency): using the first $LAT_EFF_PODS of $PODS daemon(s) (LAT_PODS=$LAT_PODS; set LAT_PODS=all for all daemons)"
+  else
+    log "test 10 (latency): using $LAT_EFF_PODS daemon(s) (LAT_PODS=$LAT_PODS)"
+  fi
+}
 
 # ------------------------------------------------------------ dataset size ---
 # DATASET_SIZE is the total of all daemons. The runner derives everything else:
@@ -974,7 +1000,7 @@ case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be prefer
            PODS_PER_NODE TOLERATE_ALL NODE_SELECTOR LAT_READ LAT_WRITE TPUT_LAT_FACTOR DATASET_SIZE IOPS_COVER_MIN \
            DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY \
            OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL \
-           WARMUP REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS; do
+           WARMUP REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT LIVE_INT WRITE_MODE NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS; do
     [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
   done
 } > "$RUN_DIR/params.env"
@@ -1192,17 +1218,30 @@ LAT_FLAGS=""; [ "$LAT" = 1 ] && LAT_FLAGS="--lat --latpercent --latpercent9s 2"
 # eb <phase-name> <measured:0|1> <hosts-var> <elbencho args...>
 # Measured phases also write a time series (<phase>.live: one aggregate row per LIVE_INT ms) for the steady-state
 # check, and with several daemons the slowest / fastest daemon (--svcminmax) to make stragglers visible.
+# Hosts specifier: VAR (all entries of $VAR in the controller) or VAR:N (first N comma-separated entries).
+eb_hosts_arg() {
+  case "$1" in
+    *:*) printf '"$(printf '\''%%s\\n'\'' "$%s" | cut -d, -f1-%s)"' "${1%:*}" "${1##*:}" ;;
+    *)   printf '"$%s"' "$1" ;;
+  esac
+}
+eb_hosts_count() {
+  case "$1" in
+    *:*) echo "${1##*:}" ;;
+    *)   echo "$PODS" ;;
+  esac
+}
 eb_cmd() {
   local name=$1 measured=$2 hv=$3; shift 3
   local extra="--liveint $LIVE_INT"
   if [ "$measured" = 1 ]; then
     extra="$extra $LAT_FLAGS --livecsv $REMOTE_DIR/$name.live $EXTRA_ARGS"
-    [ "$PODS" -gt 1 ] 2>/dev/null && extra="$extra --svcminmax"
+    if [ "$(eb_hosts_count "$hv")" -gt 1 ] 2>/dev/null; then extra="$extra --svcminmax"; fi
   fi
   # data content of every write (prepare included): compressible/dedupable when BLOCKVARPCT < 100
   if [ -n "$BLOCKVARPCT" ] && [[ " $* " == *" -w "* ]]; then extra="$extra --blockvarpct $BLOCKVARPCT"; fi
-  printf 'elbencho %s --hosts "$%s" %s --label %q --csvfile %s/%s.csv --resfile %s/%s.txt %s %s' \
-    "$S3_AUTH" "$hv" "$LIVE_FLAGS" "$PROTO/$TEST-$TNAME/$name" "$REMOTE_DIR" "$name" "$REMOTE_DIR" "$name" \
+  printf 'elbencho %s --hosts %s %s --label %q --csvfile %s/%s.csv --resfile %s/%s.txt %s %s' \
+    "$S3_AUTH" "$(eb_hosts_arg "$hv")" "$LIVE_FLAGS" "$PROTO/$TEST-$TNAME/$name" "$REMOTE_DIR" "$name" "$REMOTE_DIR" "$name" \
     "$extra" "$(printf '%q ' "$@")"
 }
 # The command as it runs (LAT flags, EXTRA_ARGS, BLOCKVARPCT included), without the bookkeeping options
@@ -1234,14 +1273,15 @@ eb_warmup() {
   return $rc
 }
 eb() {
-  local name=$1 rc=0
-  if [ "$2" = 1 ] && [ "$WARMUP" -gt 0 ] && [[ " $* " == *" --timelimit "* && " $* " == *" --infloop "* ]]; then
+  local name=$1 measured=$2 hv=$3 rc=0 hcnt
+  hcnt=$(eb_hosts_count "$hv")
+  if [ "$measured" = 1 ] && [ "$WARMUP" -gt 0 ] && [[ " $* " == *" --timelimit "* && " $* " == *" --infloop "* ]]; then
     eb_warmup "$@" || return $?
   fi
   log "phase '$name': $(eb_show "$(eb_cmd "$@")")"
-  [ "$2" = 1 ] && cpu_begin elbencho
+  if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_begin elbencho; fi
   ctl_run "$(eb_cmd "$@")" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
-  [ "$2" = 1 ] && cpu_end "$name"
+  if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_end "$name"; fi
   return $rc
 }
 
@@ -1321,10 +1361,10 @@ n=$(awk "NR > 2 { sub(/^ */, \"\"); split(\$0, a, /[: ]+/); if (a[1] != \"lo\") 
 [ -n "$u" ] && echo "$u ${t:-0} $(date +%s%N) $(nproc) ${n:-- -}"'
 : "${CPU_SAMPLE_PODS:=64}"   # with more pods, the CPU of this many pods (evenly spread) is sampled
 cpu_sample() {   # cpu_sample <outfile> <container>...   (waits only for its own kubectl calls, 16 at a time)
-  local out=$1 i c idx pids=() p; shift
+  local out=$1 i c idx pids=() p npods=${CPU_POD_LIMIT:-$PODS}; shift
   : > "$out"
-  idx=$(seq 0 $((PODS - 1)))
-  [ "$PODS" -le "$CPU_SAMPLE_PODS" ] || idx=$(awk -v p="$PODS" -v k="$CPU_SAMPLE_PODS" 'BEGIN { for (j = 0; j < k; j++) print int(j * p / k) }')
+  idx=$(seq 0 $((npods - 1)))
+  if [ "$npods" -gt "$CPU_SAMPLE_PODS" ]; then idx=$(awk -v p="$npods" -v k="$CPU_SAMPLE_PODS" 'BEGIN { for (j = 0; j < k; j++) print int(j * p / k) }'); fi
   for i in $idx; do
     for c in "$@"; do
       { r=$($K exec "$FULL-$i" -c "$c" -- sh -c "$CPU_PROBE" 2>/dev/null) && [ -n "$r" ] && echo "$i $c $r" >> "$out"; } &
@@ -1436,8 +1476,9 @@ cpu_end() {
   for ph in "$@"; do echo "$st" > "$RUN_DIR/$ph.cpu"; done
   # shellcheck disable=SC2086
   set -- $st
+  local npods=${CPU_POD_LIMIT:-$PODS}
   log "daemon CPU: average $1 cores per pod, busiest pod $2 of $5 cores ($3%)$([ "$4" -gt 0 ] && echo ", throttled $4% of the time")$(
-    [ "$PODS" -gt "$CPU_SAMPLE_PODS" ] && echo " ($CPU_SAMPLE_PODS of $PODS pods sampled)")"
+    [ "$npods" -gt "$CPU_SAMPLE_PODS" ] && echo " ($CPU_SAMPLE_PODS of $npods pods sampled)")"
   [ "$6" != - ] && log "network ($([ "$netsrc" != pods ] && echo "$netsrc, all traffic of the nodes" || echo "daemon pods only - NFS / block volume traffic of the node is not included")): busiest node $6 Gbit/s$([ "$8" != - ] && echo " ($8% of NET_GBPS=$NET_GBPS)"), all $7 Gbit/s$(
     [ -z "${NET_GBPS:-}" ] && echo " (set NET_GBPS=<node NIC speed> to check the network limit)")"
   if [ "$3" -ge "$CLIENT_CPU_MAX" ]; then
@@ -1560,7 +1601,7 @@ summarize() {
       [ -e "$f" ] || continue
       local ph pcts st
       ph=$(basename "$f" .csv); pcts=$(lat_pcts "${f%.csv}.txt"); st=$(steady "$ph")
-      awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v meta="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT,$PODS,${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
+      awk -F, -v phase="$ph" -v sum="$RESULTS_DIR/summary.csv" -v meta1="$RUN_ID,$PROTO,$TEST-$TNAME,$LAYOUT" -v def_pods="$PODS" -v meta2="${NCONNECT:-}" -v dir="$RUN_DIR" -v sw="${SWEEP_ID:-}" -v pcts="$pcts" -v st="$st" \
           -v tail="${REPEAT_ID:-},$([ -e "$RUN_DIR/.warm-$ph" ] && echo "$WARMUP" || echo 0),$WRITE_MODE,$(net_of "${f%.csv}.cpu")" -v cpu="$(cut -d' ' -f3 "${f%.csv}.cpu" 2>/dev/null || true)" -v dsg="$(awk -v b="${DATASET_BYTES:-0}" 'BEGIN{ if (b>0) printf "%.1f", b/1073741824 }')" '
         BEGIN { n=split(pcts, a, ";"); for (i=1;i<=n;i++) if (split(a[i], kv, "=")==2) pc[kv[1]]=kv[2]
                 split(st, s, " "); if (s[1]=="-") s[1]=""; if (s[2]=="-") s[2]=""; if (s[4]=="-") s[4]="" }
@@ -1578,7 +1619,8 @@ summarize() {
           lr=g("rwmix read IO lat us [avg]"); if (lr=="") lr=g("rwmix read Ent lat us [avg]")
           split(pc[op], q, ":")   # w50 w99 w999 r50 r99 r999
           printf "%-14s %-10s %12s %12s %12s %10s %10s %11s %11s %5s %7s %7s\n", phase, op, iops, (r==""?"-":r), tot, g("MiB/s [first]"), (r==""?"-":g("rwmix read MiB/s [first]")), la, lr, (cpu==""?"-":cpu), (s[1]==""?"-":s[1]), (s[2]==""?"-":s[2])
-          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), g("rwmix read MiB/s [first]"), la, lr, q[2], q[5], $(h["time ms [last]"]), dsg, dir, sw, cpu, q[1], q[4], q[3], q[6], s[1], s[2], s[4], tail >> sum
+          hp=g("hosts"); if (hp !~ /^[1-9][0-9]*$/) hp=def_pods
+          printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", meta1, hp, meta2, g("threads"), g("IO depth"), g("block size"), phase, op, iops, r, tot, g("MiB/s [first]"), g("rwmix read MiB/s [first]"), la, lr, q[2], q[5], $(h["time ms [last]"]), dsg, dir, sw, cpu, q[1], q[4], q[3], q[6], s[1], s[2], s[4], tail >> sum
         }' "$f"
     done
   } | tee "$out"

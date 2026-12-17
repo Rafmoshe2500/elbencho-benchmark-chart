@@ -59,8 +59,9 @@ run_test() {
     05|06|07)
            prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w --rwmixpct "$READ_PCT" --rand -b "$BS_MIX" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
     10)    prepare
-           eb lat-randread  1 ELBENCHO_HOSTS -r --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS"
-           eb lat-randwrite 1 ELBENCHO_HOSTS -w --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
+           lat_log
+           eb lat-randread  1 "$LAT_HOSTS" -r --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS"
+           eb lat-randwrite 1 "$LAT_HOSTS" -w --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$PATHS" ;;
     11)    # META_FILES per thread, spread over META_DIRS directories of every thread (elbencho -n dirs, -N files per dir)
            local d=${META_DIRS:-$(( (META_FILES + 999) / 1000 ))}; [ "$d" -ge 1 ] 2>/dev/null || d=1
            local per=$(( (META_FILES + d - 1) / d ))

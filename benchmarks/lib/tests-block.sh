@@ -42,8 +42,9 @@ run_test() {
     05|06|07)
            prepare; eb "$TNAME" 1 ELBENCHO_HOSTS -w --rwmixpct "$READ_PCT" --rand -b "$BS_MIX" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
     10)    prepare
-           eb lat-randread  1 ELBENCHO_HOSTS -r --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV"
-           eb lat-randwrite 1 ELBENCHO_HOSTS -w --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
+           lat_log
+           eb lat-randread  1 "$LAT_HOSTS" -r --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV"
+           eb lat-randwrite 1 "$LAT_HOSTS" -w --rand -b "$BS" "${io[@]}" "${TIMED[@]}" "$DEV" ;;
     11)    die "test 11 (metadata) needs a filesystem - not applicable to raw block devices" ;;
   esac
 }
