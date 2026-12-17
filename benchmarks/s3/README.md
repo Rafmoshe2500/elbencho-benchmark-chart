@@ -1,9 +1,8 @@
 # S3 object storage: how to run every test
 
-No volumes: the daemons get the endpoint and the keys from a Secret. The multi tests spread the load over `BUCKETS` (4) buckets `elbencho-1..4`, the single tests use `elbencho-single`, the mixes `elbencho-mix`, the AI tests `elbencho-ai`, the matrix (18) `elbencho-matrix`. "IOPS" on S3 = object requests per second.
+No volumes: the daemons get the endpoint and keys from a Secret. Multi tests spread load over `BUCKETS` (4) buckets `elbencho-1..4`, single tests use `elbencho-single`, mixes `elbencho-mix`, AI tests `elbencho-ai`, and the matrix (18) `elbencho-matrix`. "IOPS" on S3 = object requests per second.
 
-All variables, what they change, and the background are in [../README.md](../README.md). Every value is `KEY=VALUE`,
-as an argument or an environment variable; arguments win.
+For shared defaults, profiles (`PROFILE=quick|standard|research`), dry runs (`PLAN=1`), symbolic `TESTS`, `--help`/`--help-adv`, parameter precedence, and result files, see [../README.md](../README.md#quick-start) and [Shared defaults](../README.md#shared-defaults).
 
 ## Connection (needed by every command)
 
@@ -24,31 +23,70 @@ S="S3_ENDPOINT=http://s3-1:9000,http://s3-2:9000 S3_SECRET_NAME=s3-creds"
 | `S3_REGION` | – | |
 | `BUCKET_PREFIX` / `BUCKETS` | elbencho / 4 | bucket names and how many the multi tests use |
 
-## Defaults of every test
+## Protocol defaults and notes
+
+Everything not listed here uses the [shared defaults](../README.md#shared-defaults).
 
 | | Default | Change with |
 |---|---|---|
-| load generators | 2 pods (test 17: one per node) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
-| CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
-| duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
-| warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
-| cooldown (write/prepare → read) | 0 s | `COOLDOWN=120`, or poll with `COOLDOWN_CMD=...` (see [../README.md](../README.md)) |
-| runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
-| steady-state / skew checks | unsteady > 10 % CoV/drift; skew > 125 % | `STEADY_COV=5 STEADY_DRIFT=5 SKEW_MAX_PCT=115` |
-| dataset | 16g for IOPS tests and mixes, 4t for 03, 04, 16; objects per thread = `DATASET_SIZE / (OBJ_SIZE × PODS × THREADS)` | `DATASET_SIZE=10t`, `OBJ_SIZE=64k` |
-| latency target, avg/p99 ms | read `30/90`, write `30/90` | `LAT_READ=1/4 LAT_WRITE=-/8` |
+| dataset | `16g` for IOPS tests and mixes, `4t` for 03, 04, 16; objects/thread = `DATASET_SIZE / (OBJ_SIZE × PODS × THREADS)` | `DATASET_SIZE=10t`, `OBJ_SIZE=64k` |
+| latency target, avg/p99 ms | read `30/90`, write `30/90` (`TPUT_LAT_FACTOR=1`) | `LAT_READ=1/4 LAT_WRITE=-/8` |
 
-Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod, daemon skew (`SKEW%`), and a
-`TARGET ... within / OVER the target` line, writes `env.json` and `commands.sh` (with `$ELBENCHO_S3` and any `--s3secret` masked), and appends one row per phase to `benchmarks/results/summary.csv`.
-With `PREPARE=auto`, matching the StatefulSet marker is followed by a cheap `elbencho --stat` probe of the first and last object under the prefix via the controller; if either object is missing, the runner warns and re-prepares.
+- **Prepare & validation:** with `PREPARE=auto`, matching the StatefulSet marker is followed by a cheap `elbencho --stat` probe of the first and last object under the prefix via the controller; if either object is missing, the runner warns and re-prepares.
+- **Secrets masking:** `commands.sh` and `PLAN=1` keep credentials as `$ELBENCHO_S3` and redact any `--s3secret` flag or literal `S3_SECRET_KEY`/`AWS_SECRET_ACCESS_KEY`/`PROM_TOKEN`.
+- **`PROFILE=research`:** applies `WARMUP=60`, `DURATION=600`, `REPEATS=3`, `COOLDOWN=60`, `CLIENT_CPU=1` (`PRECOND=steady` is skipped because it is `raw-block` only).
+
+## Quick start and sample output
+
+```bash
+./benchmarks/s3/02-read-iops.sh --help                          # key options (--help-adv for all)
+./benchmarks/s3/02-read-iops.sh $S PROFILE=quick PLAN=1         # preview without touching the cluster or creating a Secret
+./benchmarks/run-suite.sh s3 $S PROFILE=quick                   # sanity set (01 02 03 04 10), 10s/60s
+./benchmarks/run-suite.sh s3 $S TESTS="*read*" PLAN=1           # includes 02, 04, 08 and 16-range-read
+```
+
+Sample `PLAN=1` output (credentials stay masked as `$ELBENCHO_S3`; no Secret, bucket, or `kubectl exec` runs):
+
+```
+=== PLAN: s3 02-read-iops ===
+Deployment:
+  namespace:       elbencho-bench
+  release:         eb-s3 (layout: multi, instances/pod: 2)
+  pods:            2 (spread: preferred, tolerate_all: 0)
+  cpu / memory:    <unset> (limit: 0) / <unset>
+  StorageClass:    none (S3)
+  PVC size:        none (S3)
+  S3 endpoint:     http://s3.infra.svc:8333
+  S3 secret:       eb-s3-s3-creds (would be created from S3_ACCESS_KEY/S3_SECRET_KEY)
+  buckets:         ebval-[1-2] (prefix: ebval, count: 2)
+  keep:            1
+  rendered values: ok (15 lines)
+Dataset:
+  size:            256.0 KiB (1 x 4k per thread x 64 threads)
+  mode:            PREPARE=auto  PRECOND=fill  WRITE_MODE=overwrite
+  prepare:         yes (iops-multi: marker missing/changed or PREPARE=always for ebval-[1-2],obj=4k,n=1, ranks>=64)
+Commands:
+   1. [mkbuckets] (unmeasured, untimed) elbencho $ELBENCHO_S3 --hosts "$ELBENCHO_HOSTS" -d -t 1 ebval-\[1-2\]
+   2. [prepare] (unmeasured, untimed) elbencho $ELBENCHO_S3 --hosts "$ELBENCHO_HOSTS" -w -t 32 -n 1 -N 1 -s 4k -b 4k --s3objprefix iops/ ebval-\[1-2\]
+   3. [read-iops-warmup] (warmup, 30s) elbencho $ELBENCHO_S3 --hosts "$ELBENCHO_HOSTS" -r --s3fastget -t 32 --iodepth 1 -n 1 -N 1 -s 4k -b 4k --s3objprefix iops/ --timelimit 30 --infloop ebval-\[1-2\]
+   4. [read-iops] (measured, 300s) elbencho $ELBENCHO_S3 --hosts "$ELBENCHO_HOSTS" --lat --latpercent --latpercent9s 2 -r --s3fastget -t 32 --iodepth 1 -n 1 -N 1 -s 4k -b 4k --s3objprefix iops/ --timelimit 300 --infloop ebval-\[1-2\]
+Estimated total time: 5m 30s (330s) + untimed (mkbuckets,prepare) + deploy/overhead
+```
+
+Sample live `summary.txt` lines (2 pods, 2 threads, 4k GET against SeaweedFS):
+
+```
+PHASE          OP                 IOPS      RD-IOPS   TOTAL-IOPS      MiB/s   RD-MiB/s      LAT-us   RD-LAT-us  CPU%    COV%  DRIFT%  SKEW%
+read-iops      READ               1241            -         1241          4          -        3182                 3       -       -  100.8
+TARGET read-iops      read avg 3.18 / p99 6.40 ms, write avg - / p99 - ms  ->  within the target  (read avg <= 30, p99 <= 90; write avg <= 30, p99 <= 90 (ms))
+```
 
 ## The tests
 
-### 01 – Max write IOPS (PUT)
+See [The tests](../README.md#the-tests) for the full overview.
 
-PUTs of small objects. Default `WRITE_MODE=overwrite`: the objects are written first, then every thread replaces
-its own objects in a loop. `WRITE_MODE=fresh`: every PUT creates a new key (once, removed afterwards).  
-Defaults: `OBJ_SIZE=4k` `THREADS=32` (32 requests in flight per pod; `IODEPTH` has no effect).
+### 01 – Max write IOPS (PUT)
+PUTs of small objects (`WRITE_MODE=overwrite` replaces prepared objects in a loop; `fresh` writes new keys once and removes them afterwards). Defaults: `OBJ_SIZE=4k` `THREADS=32` (`IODEPTH` has no effect on whole-object S3 requests).
 
 ```bash
 ./benchmarks/s3/01-write-iops.sh $S PODS=4
@@ -58,9 +96,7 @@ Defaults: `OBJ_SIZE=4k` `THREADS=32` (32 requests in flight per pod; `IODEPTH` h
 ```
 
 ### 02 – Max read IOPS (GET)
-
-GETs of the prepared small objects (`--s3fastget`).  
-Defaults: `OBJ_SIZE=4k` `THREADS=32` `DATASET_SIZE=16g`.
+GETs of prepared small objects (`--s3fastget`). Defaults: `OBJ_SIZE=4k` `THREADS=32` `DATASET_SIZE=16g`.
 
 ```bash
 ./benchmarks/s3/02-read-iops.sh $S PODS=4
@@ -69,9 +105,7 @@ Defaults: `OBJ_SIZE=4k` `THREADS=32` `DATASET_SIZE=16g`.
 ```
 
 ### 03 – Max write throughput
-
-Multipart PUTs of large objects.  
-Defaults: `OBJ_SIZE=256m`, parts `BS=16m`, `THREADS=16` `IODEPTH=1` (parts in flight per thread).
+Multipart PUTs of large objects. Defaults: `OBJ_SIZE=256m`, parts `BS=16m`, `THREADS=16` `IODEPTH=1` (parts in flight per thread).
 
 ```bash
 ./benchmarks/s3/03-write-throughput.sh $S PODS=4
@@ -80,9 +114,7 @@ Defaults: `OBJ_SIZE=256m`, parts `BS=16m`, `THREADS=16` `IODEPTH=1` (parts in fl
 ```
 
 ### 04 – Max read throughput
-
-GETs of the large objects in `BS` ranges.  
-Defaults: `OBJ_SIZE=256m` `BS=16m` `THREADS=16` `DATASET_SIZE=4t`.
+GETs of large objects in `BS` ranges. Defaults: `OBJ_SIZE=256m` `BS=16m` `THREADS=16` `DATASET_SIZE=4t`.
 
 ```bash
 ./benchmarks/s3/04-read-throughput.sh $S PODS=4
@@ -90,9 +122,7 @@ Defaults: `OBJ_SIZE=256m` `BS=16m` `THREADS=16` `DATASET_SIZE=4t`.
 ```
 
 ### 05 – 70/30 mix, 32k-128k
-
-Readers (70% of THREADS) GET and writers PUT objects of mixed sizes at the same time; the summary shows the real read share.  
-Defaults: `BS_MIX=32k:1,64k:1,128k:1` `THREADS=20` (14 readers + 6 writers) `DATASET_SIZE=16g`.
+Two coordinated runs (70% reader / 30% writer threads) on `<BUCKET_PREFIX>-mix`; see [How the 70/30 mixes work](../README.md#how-the-7030-mixes-work). Defaults: `BS_MIX=32k:1,64k:1,128k:1` `THREADS=20` `DATASET_SIZE=16g`.
 
 ```bash
 ./benchmarks/s3/05-mix70-32k-128k.sh $S PODS=4
@@ -100,20 +130,13 @@ Defaults: `BS_MIX=32k:1,64k:1,128k:1` `THREADS=20` (14 readers + 6 writers) `DAT
 ```
 
 ### 06 – 70/30 mix, small objects
-
-The same with objects of 1k, 2k and 4k.  
-Defaults: `BS_MIX=1k:1,2k:1,4k:1` `THREADS=20`.  
-16g of small objects are ~7 million objects, so the treefile that elbencho uploads to every daemon is large. The runner
-times this upload with a dry run and starts readers and writers together only after it (see "How the 70/30 mixes work" in
-[../README.md](../README.md); `START_DELAY=<seconds>` to set the lead time by hand).
+Defaults: `BS_MIX=1k:1,2k:1,4k:1` `THREADS=20`. 16g is ~7 million objects, so the treefile uploaded to every daemon is large; the runner times it with a dry run (`START_DELAY=<seconds>` to set manually).
 
 ```bash
 ./benchmarks/s3/06-mix70-4k.sh $S PODS=4
 ```
 
 ### 07 – 70/30 mix, large objects
-
-The same with objects of 256k, 512k and 1m.  
 Defaults: `BS_MIX=256k:1,512k:1,1m:1` `THREADS=20`.
 
 ```bash
@@ -121,27 +144,21 @@ Defaults: `BS_MIX=256k:1,512k:1,1m:1` `THREADS=20`.
 ```
 
 ### 08 – Read IOPS on one bucket
-
-Like 02, all pods on one bucket. Shows whether one bucket is a bottleneck.  
-Defaults: as 02.
+All pods on `<BUCKET_PREFIX>-single`. Defaults: as 02.
 
 ```bash
 ./benchmarks/s3/08-single-target-read-iops.sh $S PODS=4
 ```
 
 ### 09 – Write IOPS on one bucket
-
-Like 01, on one bucket.  
-Defaults: as 01.
+Same as 08, for PUTs. Defaults: as 01.
 
 ```bash
 ./benchmarks/s3/09-single-target-write-iops.sh $S PODS=4
 ```
 
 ### 10 – Latency, one request at a time
-
-PUT, then GET of 4k objects with one thread on the first `LAT_PODS` (default `1`) daemon(s): latency with p99, p99.9, p99.99. The 1000 objects per active daemon are written once beforehand. Keeps a multi-pod deployment in place without measuring N concurrent streams; set `LAT_PODS=all` for the old behaviour.  
-Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, 5 min each phase.
+PUT, then GET of `BS` objects with 1 thread on the first `LAT_PODS` (default `1`) daemon(s); 1000 objects per active daemon are written once beforehand. Defaults: `BS=4k`, `LAT_PODS=1`.
 
 ```bash
 ./benchmarks/s3/10-latency-qd1.sh $S PODS=4               # 1 active daemon (1 stream)
@@ -150,9 +167,7 @@ Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, 5 min each phase.
 ```
 
 ### 11 – Metadata
-
-PUT of empty objects, LIST (parallel), HEAD, DELETE: operations/s and latency.  
-Defaults: `META_FILES=2000` objects per thread, `THREADS=16`.
+PUT of empty objects, LIST (parallel), HEAD, DELETE (`META_DIRS` does not apply on S3); see [Metadata](../README.md#metadata-test-11). Defaults: `META_FILES=2000`, `THREADS=16`.
 
 ```bash
 ./benchmarks/s3/11-metadata.sh $S PODS=4
@@ -160,10 +175,7 @@ Defaults: `META_FILES=2000` objects per thread, `THREADS=16`.
 ```
 
 ### 14 – AI training (MLPerf Storage style)
-
-All pods read the whole sample dataset in a new random order every epoch, then write their checkpoint shard
-(`CKPT_MODE=sync`, or `async` during the next epoch's reads), and finally read the last checkpoint back.  
-Defaults: `TRAIN_PRESET=resnet50` (100,000 samples of 115k), `EPOCHS=3`, `TRAIN_THREADS=8`, `CKPT_SIZE=8g` per pod.
+Shared `<BUCKET_PREFIX>-ai` dataset + sync/async checkpoint + restore; see [AI workloads](../README.md#ai-workloads-tests-14-15). Defaults: `TRAIN_PRESET=resnet50`, `EPOCHS=3`, `TRAIN_THREADS=8`, `CKPT_SIZE=8g`.
 
 ```bash
 ./benchmarks/s3/14-ai-training.sh $S PODS=8
@@ -172,10 +184,7 @@ Defaults: `TRAIN_PRESET=resnet50` (100,000 samples of 115k), `EPOCHS=3`, `TRAIN_
 ```
 
 ### 15 – AI inference
-
-`load`: every pod reads the full model at the same time (cold start); `lookup`: small random reads at queue depth 1
-(RAG / index); `kvcache`: 50/50 read/write of 2m chunks.  
-Defaults: `MODEL_SIZE=16g` in `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="load lookup kvcache"`.
+`load`, `lookup`, and `kvcache` on `<BUCKET_PREFIX>-ai`; see [AI workloads](../README.md#ai-workloads-tests-14-15). Defaults: `MODEL_SIZE=16g`, `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="load lookup kvcache"`.
 
 ```bash
 ./benchmarks/s3/15-ai-inference.sh $S PODS=16
@@ -184,9 +193,7 @@ Defaults: `MODEL_SIZE=16g` in `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="
 ```
 
 ### 16 – Range reads
-
-Random byte-range GETs at random offsets of large objects: the Parquet/ORC pattern of Trino or Spark.  
-Defaults: `OBJ_SIZE=256m`, `RANGE_BS=64k:1,1m:2,8m:1` (size of every ranged GET), `THREADS=16`, `DATASET_SIZE=4t`.
+Random byte-range GETs at random offsets of large objects (Parquet/ORC pattern). Defaults: `OBJ_SIZE=256m`, `RANGE_BS=64k:1,1m:2,8m:1`, `THREADS=16`, `DATASET_SIZE=4t`.
 
 ```bash
 ./benchmarks/s3/16-range-read.sh $S PODS=4
@@ -194,12 +201,7 @@ Defaults: `OBJ_SIZE=256m`, `RANGE_BS=64k:1,1m:2,8m:1` (size of every ranged GET)
 ```
 
 ### 17 – Find the maximum within the latency target
-
-A pod on every node (`PODS=auto`, `CPU=auto`), `SWEEP_TEST` with a growing load: THREADS per pod `8 16 32 64 128 256` (03/04: `2 … 64`), 5 min per step. It stops when
-the latency target is missed, when two steps gain less than 3%, or when the pods run out of CPU, and prints
-`BEST within target` with the settings of the best step. After a missed target it bisects between the last step
-within it and the first over it (`FIND_REFINE`, 2 more steps). With `NET_GBPS` (Gbit/s of a node NIC) a full client
-NIC stops it too (`NET-LIMITED`).
+THREADS ladder `8 16 32 64 128 256` (03/04/16: `2 … 64`), `PODS=auto`, `CPU=auto`, `FIND_REFINE=2`; see [Finding the maximum](../README.md#finding-the-maximum).
 
 ```bash
 ./benchmarks/s3/17-find-max.sh $S SWEEP_TEST=01     # max write IOPS
@@ -256,9 +258,7 @@ deploy checks, CPU sampling, elbencho setup and fetching results (an estimate; 7
 **Objects.** `large` = objects of a random size between 1 MiB and 4 MiB (`MATRIX_LARGE=1m-4m`), `small` = between
 3 KiB and 4 KiB (`MATRIX_SMALL=3k-4k`), uniformly random per object. Every object is one S3 request, so the "block"
 is the object itself (multipart parts must be at least 5 MiB, so a 1–4 MiB block can only be a whole object).
-Every cell works on its own set of objects under its own key prefix in the bucket `<BUCKET_PREFIX>-matrix`. The
-size of the set (in `count` mode it sets the length of a phase, in `time` mode how much data GET reads over and
-over and how many objects DELETE has):
+Every cell works on its own set of objects under its own key prefix in the bucket `<BUCKET_PREFIX>-matrix`.
 
 | | Objects per thread | At least (per cell) | At most (per cell) |
 |---|---|---|---|
@@ -266,13 +266,13 @@ over and how many objects DELETE has):
 | small | `MATRIX_SMALL_OBJS=50` | `MATRIX_SMALL_MIN=5000` | `MATRIX_SMALL_MAX=300000` |
 
 and never less than one object per thread. With the defaults the sets of all cells are ~2.9 million objects,
-~1.4 TiB (with `MATRIX_DELETE=per-cell` each cell deletes its set again and the largest cell holds ~244 GiB; with
-`MATRIX_DELETE=end` all ~1.4 TiB stay in S3 until Pass 2). `MATRIX_PLAN=1` prints the objects
-and data of every cell and the expected time without running anything. The sizes come from an object list (elbencho custom tree
-mode) that elbencho uploads to every pod before a phase; at 1024 pods and 300,000 objects that is ~7 MiB per pod.
+~1.4 TiB. `PLAN=1` (or the legacy alias `MATRIX_PLAN=1`) prints the cell table, the first cell's `elbencho` commands,
+and the estimated time without touching the cluster or writing files. At 1024 pods and 300,000 objects, the uploaded
+treefile is ~7 MiB per pod.
 
 ```bash
-./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PLAN=1                   # the plan only
+./benchmarks/s3/18-put-get-delete-matrix.sh $S PLAN=1                          # the plan only (no cluster/file writes)
+./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PLAN=1                   # the plan only (alias for PLAN=1)
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S                                 # all 216 tests, 10 min each
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_DELETE=end               # all PUT+GET first, all DELETEs at the end
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S DURATION=300                    # 5 min each
@@ -282,11 +282,7 @@ mode) that elbencho uploads to every pod before a phase; at 1024 pods and 300,00
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_RESUME=matrix-20261123-101500           # go on after an interruption
 ```
 
-The order is pods (1 → 1024), then class, then threads, so that the StatefulSet only grows 6 times (with `MATRIX_DELETE=end`, Pass 2 runs DELETE in reverse pod order 1024 → 1 so it only scales down). A failed cell
-gets `failed` rows and the matrix goes on (`CONTINUE=0` stops it); in `per-cell` mode its objects are deleted (in `end` mode no deletes happen during Pass 1). `MATRIX_RESUME=<id>`
-reruns the same grid (from `matrix-<id>.grid`) and only the missing or failed cells/phases. 1024 pods need a cluster
-that can schedule them (pod count per node, IPs); the rollout wait is 30 minutes for this test (`WAIT_TIMEOUT`). The
-pods stay deployed at the end (`./benchmarks/cleanup.sh s3`, or `KEEP=0`).
+The order is pods (1 → 1024), then class, then threads, so that the StatefulSet only grows 6 times (with `MATRIX_DELETE=end`, Pass 2 runs DELETE in reverse pod order 1024 → 1 so it only scales down). A failed cell gets `failed` rows and the matrix goes on (`CONTINUE=0` stops it). `MATRIX_RESUME=<id>` reruns the same grid (from `matrix-<id>.grid`) and only the missing or failed cells/phases. `WAIT_TIMEOUT` defaults to `30m` for this test.
 
 **The CSV.** One row per test, latencies in ms:
 
@@ -294,34 +290,22 @@ pods stay deployed at the end (`./benchmarks/cleanup.sh s3`, or `KEEP=0`).
 |---|---|
 | `test_no`, `operation`, `size_class`, `object_size_range`, `pods`, `threads_per_pod`, `total_threads` | which test |
 | `run_mode`, `dataset_objects` | `time` / `count`, and the number of objects in the set of the cell |
-| `objects`, `total_mib`, `avg_object_kib`, `elapsed_s`, `ops_per_s`, `mib_per_s` | requests done (time mode: the loops counted, so more than the set), data, average object size of the set, duration and rate (until the last thread finished) |
-| `lat_avg/min/max_ms`, `lat_p50/p90/p99/p99_9_ms` | **total latency per object** as the application sees it (elbencho "Objects latency": the whole PUT / GET / DELETE of one object, client overhead included) |
-| `clat_avg/min/max_ms`, `clat_p50/p90/p99/p99_9_ms` | **completion latency per S3 request**: from sending the request until the response is complete (elbencho "IO latency"). With one request per object it is almost equal to `lat`; the difference is client-side work. DELETE is measured once per object: `clat = lat` |
-| `storage_lat_avg/p50/p90/p99_ms` | **latency measured by the storage system itself**, from its metrics (see below); empty if not configured |
-| `client_cpu_util_pct` | CPU use of the load generator **nodes** during the phase, average over the pods (elbencho `--cpu`, from `/proc/stat`: the whole node) |
-| `pod_cpu_avg_cores`, `pod_cpu_busiest_cores`, `pod_cpu_busiest_pct`, `pod_cpu_throttled_pct` | CPU the elbencho containers used themselves (cgroup counters; with more than 64 pods, 64 of them are sampled: `CPU_SAMPLE_PODS`) |
-| `verdict` | `ok`, `CLIENT-LIMITED` (the busiest pod used >= `CLIENT_CPU_MAX` % of its CPU: that row measures the load generators, not the storage), `failed` |
-| `start_utc`, `end_utc`, `run_dir` | when the phase ran, and its folder (elbencho result files with the full latency histograms) |
+| `objects`, `total_mib`, `avg_object_kib`, `elapsed_s`, `ops_per_s`, `mib_per_s` | requests done (time mode: loops included), data, average object size, duration and rate (until last thread finished) |
+| `lat_avg/min/max_ms`, `lat_p50/p90/p99/p99_9_ms` | **total latency per object** as the application sees it (elbencho "Objects latency") |
+| `clat_avg/min/max_ms`, `clat_p50/p90/p99/p99_9_ms` | **completion latency per S3 request** (elbencho "IO latency"; for DELETE, `clat = lat`) |
+| `storage_lat_avg/p50/p90/p99_ms` | **latency measured by the storage system itself** (see below); empty if not configured |
+| `client_cpu_util_pct` | load generator node CPU (elbencho `--cpu`, `/proc/stat`) |
+| `pod_cpu_avg_cores`, `pod_cpu_busiest_cores`, `pod_cpu_busiest_pct`, `pod_cpu_throttled_pct` | elbencho container cgroup CPU (sampled up to `CPU_SAMPLE_PODS=64` pods) |
+| `verdict` | `ok`, `CLIENT-LIMITED`, or `failed` |
+| `start_utc`, `end_utc`, `run_dir` | phase window and result folder |
 
-p50, p99 and p99.9 (`lat_*` and `clat_*`) are elbencho's own percentiles, as it prints them. elbencho prints no
-p90: that column comes from elbencho's latency histogram (`--lathisto`), computed the way elbencho computes its
-percentiles (upper bound of the histogram bucket; checked: the same method gives exactly elbencho's p50 / p99).
+`p50`, `p99` and `p99.9` come from elbencho's percentile line; `p90` comes from its latency histogram (`--lathisto`).
 
-**Latency on the storage side.** A client can only measure the time a request took including the network. The
-storage system's own view comes from its metrics, so it is optional:
+**Latency on the storage side.**
 
-- `PROM_URL` (+ `PROM_TOKEN` for a bearer token, `PROM_INSECURE=1` for a self-signed certificate): a Prometheus
-  (or Thanos) that scrapes the storage system, reachable from your machine (e.g. `kubectl port-forward`; needs
-  `curl`). `PROM_Q_AVG`, `PROM_Q_P50`, `PROM_Q_P90`, `PROM_Q_P99` are PromQL queries with placeholders, evaluated
-  for the window of each phase: `%API%` = `PutObject` / `GetObject` / `DeleteObject`, `%api%` = the same in lower
-  case, `%op%` = `put` / `get` / `del`, `%range%` = the length of the window (e.g. `95s`). The result is in seconds
-  (`PROM_UNIT=ms` / `us` otherwise). Leave out what your system has no metric for.
-- `STORAGE_LAT_CMD`: any command instead (a vendor CLI, a REST call); it gets `OP`, `S3_API`, `START_EPOCH`,
-  `END_EPOCH`, `PODS`, `THREADS`, `OBJ_CLASS` in the environment and prints `avg p50 p90 p99` in ms (`-` = none).
-- `STORAGE_LAT_WAIT=30`: seconds to wait after a cell before asking (the metrics are scraped with a delay); the
-  window of a phase is its start until its end + this wait. Phases shorter than two scrape intervals give no value.
-
-The metric names differ between products and versions: check them on your system's `/metrics` first. Examples:
+- `PROM_URL` (+ `PROM_TOKEN`, `PROM_INSECURE=1`): Prometheus/Thanos base URL (needs `curl`). `PROM_Q_AVG`, `PROM_Q_P50`, `PROM_Q_P90`, `PROM_Q_P99` support `%API%`, `%api%`, `%op%`, and `%range%` (`PROM_UNIT=s|ms|us`).
+- `STORAGE_LAT_CMD`: custom command receiving `OP`, `S3_API`, `START_EPOCH`, `END_EPOCH`, `PODS`, `THREADS`, `OBJ_CLASS` and printing `avg p50 p90 p99` in ms (`-` = none).
+- `STORAGE_LAT_WAIT=30`: seconds to wait after a cell before querying metrics.
 
 ```bash
 # Ceph RGW (ceph-exporter): only averages exist (per-op latency sum / count)
@@ -335,12 +319,8 @@ kubectl -n monitoring port-forward svc/prometheus-operated 9090 &
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S PROM_URL=http://localhost:9090 PROM_Q_AVG="$PROM_Q_AVG" PROM_Q_P99="$PROM_Q_P99"
 ```
 
-### 19 – Latency at fixed shares of the maximum (latency curve)
-
-`SWEEP_TEST` (default 02) runs unlimited first (= 100 %), then once per `CURVE_PCTS` value (default `10 25 50 75 90`)
-with every thread rate-limited to that share of the measured MiB/s. One table, `results/curve-<time>.txt`:
-avg / p50 / p99 / p99.9 at every load. The load where p99 starts to climb (the knee) is the load to plan with.
-S3 mixes (05-07) are two coordinated runs and cannot be limited together: use 01 02 03 04 08 09 16.
+### 19 – Latency curve
+S3 mixes (`05`–`07`) are two coordinated runs and cannot be limited together: use `01 02 03 04 08 09 16`. See [Latency vs. load](../README.md#latency-vs-load-test-19) for the sample table and methodology.
 
 ```bash
 ./benchmarks/s3/19-latency-curve.sh $S SWEEP_TEST=02 THREADS=32                       # GET 4k: latency at 10 25 50 75 90 % of the max
@@ -348,17 +328,8 @@ S3 mixes (05-07) are two coordinated runs and cannot be limited together: use 01
 ./benchmarks/s3/19-latency-curve.sh $S SWEEP_TEST=04 THREADS=8                        # large GETs (MiB/s)
 ```
 
-```
-load%     target        ops/s      MiB/s    lat_avg        p50        p99      p99.9 steady    op
-   25         38         9700         38       0.20       0.18       0.45       0.95 ok        READ
-   50         77        19600         77       0.21       0.19       0.52       1.10 ok        READ
-   90        138        35500        138       0.25       0.20       0.95       1.81 ok        READ
-  100        154        39500        154       0.40       0.33       1.28       2.30 ok        READ
-```
-
-### 12 – Sweeps: one value at several steps, one table
-
-`SWEEP_PODS` defaults to `1 2 4 8`, so give it for a fixed pod count too.
+### 12 – Sweeps
+`SWEEP_PODS` defaults to `1 2 4 8` (pass it even for a fixed pod count); see [Sweeps](../README.md#sweeps-test-12).
 
 ```bash
 ./benchmarks/s3/12-scaling-sweep.sh $S SWEEP_TEST=02 SWEEP_PODS="8 4 2 1"                        # load generators
@@ -374,13 +345,13 @@ load%     target        ops/s      MiB/s    lat_avg        p50        p99      p
 ./benchmarks/run-suite.sh s3 $S PODS=auto
 ./benchmarks/run-suite.sh s3 $S TESTS="01 02 03 04" PODS=auto CONTINUE=1
 
-# the same tests on two systems, side by side (default: find-max on 01 02 03 04; ROUNDS=3 interleaves A/B/A/B)
+# side-by-side comparison (ROUNDS=3 interleaves A/B/A/B)
 ./benchmarks/compare.sh s3 TARGETS="minio=http://minio:9000 ceph=http://rgw:8080" S3_SECRET_NAME=s3-creds ROUNDS=3
 
 # bundle a run, sweep, or date with SHA-256 MANIFEST (refuses to bundle if S3_SECRET_KEY / PROM_TOKEN leaks)
 ./benchmarks/package.sh benchmarks/results/s3/02-read-iops/<timestamp>
 
-# only deploy the pods and run elbencho yourself (prints the commands)
+# only deploy the pods and run elbencho yourself
 ./benchmarks/deploy.sh s3 $S PODS=auto
 
 # remove the deployments of this protocol

@@ -23,17 +23,122 @@ benchmarks/
 ├── package.sh                       bundle a run, sweep, or date into a .tar.gz with SHA-256 MANIFEST (checks secrets)
 ├── deploy.sh                        only deploy the daemons, for elbencho runs by hand
 ├── cleanup.sh                       remove deployments / PVCs
-├── lib/                             engine (run.sh) + test definitions per family
+├── profiles/                        named run profiles (quick.env, standard.env, research.env)
+├── lib/                             engine (run.sh), wrap.sh, params.txt, profile/plan/help helpers, tests-*.sh
 └── results/                         created on first run (git-ignored)
 ```
+
+## Quick start
+
+Pick a protocol connection string, preview with `PLAN=1`, and run with a profile:
+
+```bash
+B="STORAGE_CLASS=array-a"                                  # raw-block / xfs
+N="NFS_SERVER=10.0.0.10 NFS_PATH=/export/bench"            # nfs
+S="S3_ENDPOINT=http://s3-1:9000,http://s3-2:9000 S3_SECRET_NAME=s3-creds"
+
+# 1. Inspect options (-h / --help for the key parameters, --help-adv for the full catalogue)
+./benchmarks/raw-block/02-read-iops.sh --help
+./benchmarks/run-suite.sh nfs --help
+./benchmarks/lib/run.sh --help-adv
+
+# 2. Preview without touching the cluster (no helm install, no PVC changes, no kubectl exec, no results written)
+./benchmarks/raw-block/02-read-iops.sh $B PROFILE=quick PLAN=1
+./benchmarks/run-suite.sh raw-block $B PROFILE=quick PLAN=1
+
+# 3. Run a quick smoke suite (01, 02, 03, 04, 10 with 10s warmup / 60s duration)
+./benchmarks/run-suite.sh raw-block $B PROFILE=quick
+
+# 4. Run a single test with the research profile (or override any single parameter)
+./benchmarks/raw-block/02-read-iops.sh $B PROFILE=research PODS=4
+./benchmarks/nfs/02-read-iops.sh       $N PROFILE=quick DURATION=120 WARMUP=15
+```
+
+### Profiles (`PROFILE`)
+
+Stored as pure `KEY=VALUE` files under `benchmarks/profiles/{quick,standard,research}.env` (distinct from `benchmarks/<proto>/profile.env`, which holds protocol connection/target defaults). Default is unset (today's behaviour; `PROFILE` is omitted from `params.env` and `env.json` when unset).
+
+| Profile | `WARMUP` | `DURATION` | `REPEATS` | Extra settings |
+|---|---|---|---|---|
+| `quick` | `10` | `60` | `1` | `TESTS=sanity` (used by `run-suite.sh` when `TESTS` is not explicitly set) |
+| `standard` | `30` | `300` | `1` | matches today's default timing |
+| `research` | `60` | `600` | `3` | `COOLDOWN=60`, `CLIENT_CPU=1`, `PRECOND=steady` (**`raw-block` only** — skipped on `nfs`, `xfs` and `s3` unless explicitly passed) |
+
+Each run logs which profile values were applied, kept explicit, or skipped, and records `PROFILE` in `params.env` and `env.json`. `run-suite.sh` and `compare.sh` (including `ARGS_<label>`) validate and forward `PROFILE` automatically.
+
+### Parameter precedence
+
+From highest to lowest:
+
+1. Explicit CLI `KEY=VALUE` arguments (e.g. `DURATION=120`)
+2. Explicit environment variables (e.g. `DURATION=120 ./benchmarks/...`)
+3. Named profile (`PROFILE=quick|standard|research` → `benchmarks/profiles/<name>.env`)
+4. Protocol defaults (`benchmarks/<proto>/profile.env`) and per-test defaults
+5. Global defaults (`benchmarks/lib/run.sh`)
+
+Profiles are parsed line by line (not blindly `source`d), so explicit CLI arguments and environment variables always win (e.g. `WARMUP=0` or `COOLDOWN=0` overrides `PROFILE=research`).
+
+### Dry-run preview (`PLAN=1`)
+
+Add `PLAN=1` to any test wrapper, `run.sh`, `deploy.sh`, `run-suite.sh` or `compare.sh` (for S3 test 18, `MATRIX_PLAN=1` stays as an alias). It resolves parameters, `PODS=auto` / `CPU=auto` (read-only `kubectl get nodes` / `pods`), `size_dataset`, `cache_check`, read-only PVC state, and rendered Helm values, then prints the deployment, dataset size, prepare decision, every `elbencho` command in order (`eb_show` form, secrets masked), and an estimated total time — then exits 0 with **no** `helm install`, PVC creation/deletion, `kubectl scale`, `kubectl exec`, Secret creation, or `RESULTS_DIR` writes. Read-only `kubectl` lookups are guarded with timeouts and skipped if `kubectl` is unavailable (when `PODS` is explicit). Sweeps (`12`/`17`), latency curves (`19`), the S3 matrix (`18`), and `REPEATS` list the planned steps and expand the first step in full.
+
+Sample output (`./benchmarks/raw-block/02-read-iops.sh STORAGE_CLASS=local-block PODS=2 PVC_SIZE=5Gi DATASET_SIZE=4g PROFILE=research KEEP=0 PLAN=1`):
+
+```
+=== PLAN: raw-block 02-read-iops (REPEATS=3, profile: research) ===
+--- Repeat 1 of 3 ---
+=== PLAN: raw-block 02-read-iops (profile: research) [repeat 1] ===
+Deployment:
+  namespace:       elbencho-bench
+  release:         eb-blk (layout: multi, instances/pod: 1)
+  pods:            2 (spread: preferred, tolerate_all: 0)
+  cpu / memory:    <unset> (limit: 0) / <unset>
+  StorageClass:    local-block (access: ReadWriteOnce)
+  PVC size:        5Gi (reuse existing 5Gi on 'local-block')
+  AIO:             auto (not probed in PLAN=1; assumes native)
+  keep:            1
+  rendered values: ok (17 lines)
+Dataset:
+  size:            4.0 GiB (2048m per daemon)
+  mode:            PREPARE=auto  PRECOND=steady  WRITE_MODE=overwrite
+  prepare:         yes (base marker matches dev=2048m, precond=fill, requested PRECOND=steady)
+Commands:
+   1. [precond-r1] (unmeasured, 60s) elbencho --hosts "$ELBENCHO_HOSTS" -w --rand -b 4k -t 16 --iodepth 16 --direct --timelimit 60 --infloop -s 2048m --nosvcshare /dev/elbencho
+      ... plus 4..24 more random-write round(s) of 60s each (total 5..25 rounds; stops early on SNIA SSS PTS steady state)
+   2. [cooldown] (cooldown, 60s) wait 60s after 'precond-r1' before 'read-iops'
+   3. [read-iops-warmup] (warmup, 60s) elbencho --hosts "$ELBENCHO_HOSTS" -r --rand -b 4k -t 16 --iodepth 16 --direct -s 2048m --nosvcshare --timelimit 60 --infloop /dev/elbencho
+   4. [read-iops] (measured, 600s) elbencho --hosts "$ELBENCHO_HOSTS" --lat --latpercent --latpercent9s 2 -r --rand -b 4k -t 16 --iodepth 16 --direct -s 2048m --nosvcshare --timelimit 600 --infloop /dev/elbencho
+Estimated step time:  17m to 37m (1020s..2220s) + deploy/overhead
+--- Repeats 2..3 (2 more identical repeat(s); dataset reused, KEEP=1 between repeats) ---
+[cleanup] KEEP=0: would remove release eb-blk after the last repeat
+Estimated total time: 39m to 59m (2340s..3540s) + deploy/overhead
+```
+
+### Selecting tests in `run-suite.sh` (`TESTS`)
+
+`TESTS` accepts space-separated numbers (`01 02`), wrapper names (`read-iops`, `02-read-iops`), shell globs matched against wrapper names (`"read-*"`, `"*read*"`, `"ai-*"`, `"0[1-4]"` — always quote so your shell does not expand them), and built-in aliases:
+
+| Selector | Resolves to |
+|---|---|
+| `all` *(default)* | Standard suite: `01..11` (plus `16` on S3; excludes standalone `12`, `14`, `15`, `17`, `18`, `19`) |
+| `sanity` | `01 02 03 04 10` (default when `PROFILE=quick` and `TESTS` is unset) |
+| `iops` | `01 02 08 09` |
+| `bw`, `throughput` | `03 04` |
+| `latency` | `10` (excludes `19-latency-curve`; name `latency-curve` or `latency-*` to include it) |
+| `mixed` | `05 06 07` |
+
+Duplicates are removed while preserving first-seen order. `run-suite.sh` prints the resolved list before running, and exits with an error listing all valid aliases and protocol tests if any selector does not match.
+
+### Built-in help (`--help` / `-h` / `--help-adv`)
+
+Every entry point (`run.sh`, every protocol wrapper, `run-suite.sh`, `compare.sh`, `cleanup.sh`, `package.sh`, `deploy.sh`) supports `-h` / `--help` (usage, the ~12 most important parameters with defaults, precedence, and 3 examples) and `--help-adv` (the full parameter catalogue grouped by area). All help output is rendered from a single source of truth: [`lib/params.txt`](lib/params.txt) (`name|default|group|description`), without needing `kubectl` or `helm` on `PATH`.
 
 ## Examples: every kind of run
 
 Every protocol folder also has its own README with every test, its defaults and ready commands:
 [raw-block](raw-block/README.md) · [xfs](xfs/README.md) · [nfs](nfs/README.md) · [s3](s3/README.md).
 
-Every parameter is `KEY=VALUE`, as an argument or as an environment variable. Arguments win over the environment,
-and both win over `profile.env` and the test defaults. Every example works the same way on every protocol;
+Every parameter is `KEY=VALUE`, as an argument or as an environment variable (see [Parameter precedence](#parameter-precedence) above). Every example works the same way on every protocol;
 only the connection settings differ:
 
 | protocol | connection settings |
@@ -120,6 +225,8 @@ See "Sweeps" below for all kinds.
 ./benchmarks/run-suite.sh raw-block $B PODS=auto                           # 01..10 (11 needs a filesystem)
 ./benchmarks/run-suite.sh xfs $B TESTS="01 02 03 04" PODS=8 CONTINUE=1     # continue after a failed test
 ./benchmarks/run-suite.sh s3 $S TESTS="01 02 05" PODS=8
+./benchmarks/run-suite.sh nfs $N PROFILE=quick                             # sanity set (01 02 03 04 10), 10s/60s
+./benchmarks/run-suite.sh s3 $S TESTS="read-* latency" PODS=8 PLAN=1       # symbolic names + globs, dry run
 ```
 
 ### 6. Datasets, data content and cache
@@ -152,7 +259,7 @@ See "Sweeps" below for all kinds.
 
 ### 9. S3 PUT / GET / DELETE matrix (test 18)
 ```bash
-./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_PLAN=1        # objects and data of every cell, nothing runs
+./benchmarks/s3/18-put-get-delete-matrix.sh $S PLAN=1               # objects, data, first cell commands, nothing runs (alias: MATRIX_PLAN=1)
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S                      # 216 tests, 10 min each -> results/matrix-<date>.csv
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_DELETE=end    # all PUT+GET first, all DELETEs at the end
 ./benchmarks/s3/18-put-get-delete-matrix.sh $S MATRIX_MODE=count    # every object once per test instead of 10 min
@@ -336,8 +443,29 @@ Test 13 (iodepth sweep) is now test 12 with `SWEEP_IODEPTH`, see "Sweeps".
   - A RWO volume (XFS / raw block) can only be shared by pods on the **same node**, so the runner adds the
     pod affinity for that. For multi-node sharing you need RWX: `ACCESS_MODE=ReadWriteMany`.
 
+## Shared defaults
+
+These defaults apply across **all four protocols** (each protocol README only lists what differs — connection settings, dataset size, latency targets, and protocol-specific notes):
+
+| | Default | Change with |
+|---|---|---|
+| profile | none | `PROFILE=quick`, `standard`, `research` (see [Profiles](#profiles-profile)) |
+| load generators | 2 pods (test 17, `compare.sh`: `auto`) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
+| CPU per pod | none (with `PODS=auto`: 80% of free CPU of weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
+| duration of every measured phase | 300 s (5 min; test 18: 600 s) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
+| warmup before every timed measured phase | 30 s, not measured (test 18: 0 s) | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
+| cooldown (write/prepare → read) | 0 s | `COOLDOWN=120`, or poll with `COOLDOWN_CMD=...` |
+| runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see [Measurement quality](#measurement-quality)) |
+| steady-state / skew checks | unsteady > 10 % CoV/drift; skew > 125 % | `STEADY_COV=5 STEADY_DRIFT=5 SKEW_MAX_PCT=115` |
+| dataset prepare | `auto` (marker + cheap verification) | `PREPARE=always`, `PREPARE=never` |
+| keep deployment | `1` (reused between tests) | `KEEP=0` (removes release + volumes afterwards) |
+| dry run | `0` | `PLAN=1` (prints plan without touching the cluster) |
+
+Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99, …), the CPU use of the busiest pod, daemon skew (`SKEW%`), and a `TARGET ... within / OVER the target` line, writes `params.env`, `values.yaml`, `env.json`, and `commands.sh` (masked), and appends one row per phase to `benchmarks/results/summary.csv` (see [Results](#results)).
+
 ## Parameters
 
+The machine-readable single source of truth for all parameters is [`lib/params.txt`](lib/params.txt) (`name|default|group|description`), printed by `--help-adv`.
 "What changing it does" is the effect on the measurement. Concurrency = requests in flight = `PODS × THREADS ×
 IODEPTH` (S3 IOPS tests: `PODS × THREADS`).
 
@@ -414,6 +542,8 @@ per thread, the volume size). See "Datasets" below.
 ### Deployment and operation
 | Key | Default | What it is | What changing it does |
 |---|---|---|---|
+| `PROFILE` | – | `quick`, `standard`, or `research` | Loads timing/quality defaults from `benchmarks/profiles/<name>.env` before global/protocol defaults; explicit args/env always win |
+| `PLAN` | 0 | 1 = dry run (no cluster writes or `kubectl exec`) | Prints deployment, dataset, prepare decision, `eb_show` commands and estimated time, then exits 0 (`MATRIX_PLAN=1` is an alias) |
 | `NAMESPACE` | elbencho-bench | namespace of everything | Separate namespaces = independent deployments |
 | `RELEASE_PREFIX` | eb | helm release prefix (`eb-blk`, `eb-xfs-single`, ...) | Another prefix = another deployment with its own volumes/dataset (compare.sh uses `cmp-<label>`) |
 | `KEEP` | 1 | keep the deployment after the test | 0 = remove it (and its volumes!) after the test: the next test prepares again |

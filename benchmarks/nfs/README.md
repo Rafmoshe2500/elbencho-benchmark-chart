@@ -1,9 +1,8 @@
 # NFS: how to run every test
 
-All daemons mount the same export at `/data` (the chart creates the PV with your mount options). In the multi tests every daemon works in its own sub directory (named after the pod); in the single tests (08, 09) and the AI tests they share one directory. Alternative: `NFS_STORAGE_CLASS=<an RWX StorageClass>` (mount options then come from the StorageClass).
+All daemons mount the same export at `/data` (the chart creates a static PV with your mount options). Multi tests (`01`–`07`) give each daemon its own subdirectory (`subPathExpr`); single tests (`08`, `09`) and AI tests (`14`, `15`) share one directory on a second deployment (`eb-nfs-single`). Alternative: `NFS_STORAGE_CLASS=<an RWX StorageClass>` (mount options then come from the StorageClass).
 
-All variables, what they change, and the background are in [../README.md](../README.md). Every value is `KEY=VALUE`,
-as an argument or an environment variable; arguments win.
+For shared defaults, profiles (`PROFILE=quick|standard|research`), dry runs (`PLAN=1`), symbolic `TESTS`, `--help`/`--help-adv`, parameter precedence, and result files, see [../README.md](../README.md#quick-start) and [Shared defaults](../README.md#shared-defaults).
 
 ## Connection (needed by every command)
 
@@ -20,34 +19,60 @@ N="NFS_SERVER=10.0.0.10 NFS_PATH=/export/bench"
 | `NFS_EXTRA_OPTS` | hard | more mount options, e.g. `hard,noatime` |
 | `NFS_STORAGE_CLASS` | – | instead of `NFS_SERVER`: an existing RWX StorageClass |
 
-## Defaults of every test
+## Protocol defaults and notes
+
+Everything not listed here uses the [shared defaults](../README.md#shared-defaults).
 
 | | Default | Change with |
 |---|---|---|
-| load generators | 2 pods (test 17: one per node) | `PODS=4`, `PODS=auto` (one per node), `PODS_PER_NODE=2` |
-| CPU per pod | none (with `PODS=auto`: 80% of the free CPU of the weakest node) | `CPU=16`, `CPU=auto`, `CPU_SHARE=90` |
-| duration of every measured phase | 300 s (5 min) | `DURATION=60` (quick), `DURATION=1800` (steady state) |
-| warmup before every timed measured phase | 30 s, not measured | `WARMUP=0` (quick), `WARMUP=300` (flash with a big write cache) |
-| cooldown (write/prepare → read) | 0 s | `COOLDOWN=120`, or poll with `COOLDOWN_CMD=...` (see [../README.md](../README.md)) |
-| runs per test | 1 | `REPEATS=3`: median / min / max / CoV over 3 runs (see the main README, "Measurement quality") |
-| steady-state / skew checks | unsteady > 10 % CoV/drift; skew > 125 % | `STEADY_COV=5 STEADY_DRIFT=5 SKEW_MAX_PCT=115` |
-| dataset | 4t (4 TiB) in total; `FILE_SIZE=64g` files; files per pod = `DATASET_SIZE / PODS / 64g` | `DATASET_SIZE=10t`, `FILE_SIZE=16g` |
+| dataset | `4t` total; `FILE_SIZE=64g` (`DATASET_SIZE / PODS / 64g` files per pod) | `DATASET_SIZE=10t`, `FILE_SIZE=16g` |
 | latency target, avg/p99 ms | read `2/5`, write `5/15` (03, 04, 07: × 10) | `LAT_READ=1/4 LAT_WRITE=-/8` |
+| `META_NOCACHE` (test 11) | `1` (`actimeo=0,lookupcache=none` in `NFS_SERVER` mode) | `META_NOCACHE=0` |
 
-The dataset is written once per deployment, in 1 MiB blocks (`-b 1m --direct --trunctosize`), by the first test that needs it; the
-other tests reuse it after verifying the first and last file sizes (`/data/f1` and `/data/fN`) on the pods (sampled up to 32 pods). On mismatch the runner warns and re-prepares.
-Every run also writes `env.json` with each sampled pod's actual `/proc/mounts` line for `/data` (negotiated `vers`, `nconnect`, `rsize`, `wsize`, `proto`, `addr`) and node clock skew.
-Tests 08/09 use a second deployment with its own target and dataset.
+- **Prepare & validation:** written once per deployment (`-b 1m --direct --trunctosize`); reused after checking `/data/f1` and `/data/fN` sizes (sampled up to 32 pods). On mismatch, the runner warns and re-prepares.
+- **Provenance:** `env.json` records each sampled pod's actual `/proc/mounts` line for `/data` (negotiated `vers`, `nconnect`, `rsize`, `wsize`, `proto`, `addr`) and node clock skew.
+- **`PROFILE=research`:** applies `WARMUP=60`, `DURATION=600`, `REPEATS=3`, `COOLDOWN=60`, `CLIENT_CPU=1` (`PRECOND=steady` is skipped because it is `raw-block` only).
 
-Every run prints a summary with IOPS, MiB/s, read and write latency (avg, p99 ...), the CPU use of the busiest pod and a
-`TARGET ... within / OVER the target` line, and appends one row per phase to `benchmarks/results/summary.csv`.
+## Quick start and sample output
+
+```bash
+./benchmarks/nfs/02-read-iops.sh --help                          # key options (--help-adv for all)
+./benchmarks/nfs/02-read-iops.sh $N PROFILE=quick PLAN=1         # preview without touching the cluster
+./benchmarks/run-suite.sh nfs $N PROFILE=quick                   # sanity set (01 02 03 04 10), 10s/60s
+./benchmarks/run-suite.sh nfs $N TESTS="read-* latency" PLAN=1   # symbolic selection
+```
+
+Sample `PLAN=1` output (existing 64 MiB dataset marker reused, no cluster writes or `kubectl exec`):
+
+```
+=== PLAN: nfs 02-read-iops ===
+Deployment:
+  namespace:       elbencho-bench
+  release:         eb-nfs (layout: multi, instances/pod: 2)
+  pods:            2 (spread: preferred, tolerate_all: 0)
+  cpu / memory:    <unset> (limit: 0) / <unset>
+  StorageClass:    static NFS PV (10.96.214.235:/)
+  mount options:   nfsvers=4.1,rsize=1048576,wsize=1048576,nconnect=8,hard
+  PVC size:        500Gi (nominal)
+  AIO:             auto (not probed in PLAN=1; assumes native)
+  keep:            1
+  rendered values: ok (19 lines)
+Dataset:
+  size:            64.0 MiB (2 file(s) of 16m per daemon)
+  mode:            PREPARE=auto  PRECOND=fill  WRITE_MODE=overwrite
+  prepare:         no (marker matches files=2,size=16m; files not exec-verified in PLAN=1)
+Commands:
+   1. [read-iops-warmup] (warmup, 30s) elbencho --hosts "$ELBENCHO_HOSTS" -r --rand -b 4k -t 16 --iodepth 16 -s 16m --direct --nosvcshare --timelimit 30 --infloop /data/f\[1-2\]
+   2. [read-iops] (measured, 300s) elbencho --hosts "$ELBENCHO_HOSTS" --lat --latpercent --latpercent9s 2 -r --rand -b 4k -t 16 --iodepth 16 -s 16m --direct --nosvcshare --timelimit 300 --infloop /data/f\[1-2\]
+Estimated total time: 5m 30s (330s) + deploy/overhead
+```
 
 ## The tests
 
-### 01 – Max write IOPS
+See [The tests](../README.md#the-tests) for the full overview.
 
-4k random writes (`--direct`) to the dataset files.  
-Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod).
+### 01 – Max write IOPS
+Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod, `--direct`).
 
 ```bash
 ./benchmarks/nfs/01-write-iops.sh $N PODS=4
@@ -56,8 +81,6 @@ Defaults: `BS=4k` `THREADS=16` `IODEPTH=16` (256 IOs in flight per pod).
 ```
 
 ### 02 – Max read IOPS
-
-4k random reads of the prepared dataset.  
 Defaults: `BS=4k` `THREADS=16` `IODEPTH=16`.
 
 ```bash
@@ -67,9 +90,7 @@ Defaults: `BS=4k` `THREADS=16` `IODEPTH=16`.
 ```
 
 ### 03 – Max write throughput
-
-Sequential writes of large blocks.  
-Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
+Defaults: `BS=1m` `THREADS=8` `IODEPTH=4` (sequential; supports `WRITE_MODE=fresh`).
 
 ```bash
 ./benchmarks/nfs/03-write-throughput.sh $N PODS=4
@@ -79,9 +100,7 @@ Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
 ```
 
 ### 04 – Max read throughput
-
-Sequential reads of large blocks from the dataset.  
-Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
+Defaults: `BS=1m` `THREADS=8` `IODEPTH=4` (sequential).
 
 ```bash
 ./benchmarks/nfs/04-read-throughput.sh $N PODS=4
@@ -89,9 +108,7 @@ Defaults: `BS=1m` `THREADS=8` `IODEPTH=4`.
 ```
 
 ### 05 – 70/30 mix, 32k-128k
-
-70% reads / 30% writes, random, every IO 32k, 64k or 128k (`--rwmixpct`).  
-Defaults: `BS_MIX=32k:1,64k:1,128k:1` `READ_PCT=70` `THREADS=16` `IODEPTH=8`.
+Defaults: `BS_MIX=32k:1,64k:1,128k:1` `READ_PCT=70` `THREADS=16` `IODEPTH=8` (`--rwmixpct`).
 
 ```bash
 ./benchmarks/nfs/05-mix70-32k-128k.sh $N PODS=4
@@ -99,8 +116,6 @@ Defaults: `BS_MIX=32k:1,64k:1,128k:1` `READ_PCT=70` `THREADS=16` `IODEPTH=8`.
 ```
 
 ### 06 – 70/30 mix, 4k
-
-The same with 4k IOs.  
 Defaults: `BS_MIX=4k` `READ_PCT=70` `THREADS=16` `IODEPTH=16`.
 
 ```bash
@@ -109,8 +124,6 @@ Defaults: `BS_MIX=4k` `READ_PCT=70` `THREADS=16` `IODEPTH=16`.
 ```
 
 ### 07 – 70/30 mix, 256k-1m
-
-The same with large IOs.  
 Defaults: `BS_MIX=256k:1,512k:1,1m:1` `THREADS=8` `IODEPTH=4`.
 
 ```bash
@@ -118,27 +131,21 @@ Defaults: `BS_MIX=256k:1,512k:1,1m:1` `THREADS=8` `IODEPTH=4`.
 ```
 
 ### 08 – Read IOPS on one target
-
-Like 02, but all pods on the same files in ONE directory of the export. Shows whether one volume is a bottleneck. The whole `DATASET_SIZE` is on the one target.  
-Defaults: as 02.
+All pods on the same files in one shared directory of the export (whole `DATASET_SIZE`). Defaults: as 02.
 
 ```bash
 ./benchmarks/nfs/08-single-target-read-iops.sh $N PODS=4
 ```
 
 ### 09 – Write IOPS on one target
-
-Like 01, on the one shared target.  
-Defaults: as 01.
+Same as 08, for writes. Defaults: as 01.
 
 ```bash
 ./benchmarks/nfs/09-single-target-write-iops.sh $N PODS=4
 ```
 
 ### 10 – Latency at queue depth 1
-
-4k random read, then 4k random write, one thread, one IO at a time on the first `LAT_PODS` (default `1`) daemon(s): the pure latency with p99, p99.9, p99.99. Keeps a multi-pod deployment in place without measuring N concurrent streams; set `LAT_PODS=all` for the old behaviour.  
-Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, QD1, 5 min each phase.
+Defaults: `BS=4k`, `LAT_PODS=1` (set `LAT_PODS=all` for 1 stream per daemon), 1 thread, QD1.
 
 ```bash
 ./benchmarks/nfs/10-latency-qd1.sh $N PODS=4               # 1 active daemon (true QD1)
@@ -147,11 +154,7 @@ Defaults: `BS=4k`, `LAT_PODS=1`, 1 thread, QD1, 5 min each phase.
 ```
 
 ### 11 – Metadata
-
-Create, stat and delete many empty files and directories (operations/s and latency).  
-The stat runs without the client attribute / lookup cache (`META_NOCACHE=1`: `actimeo=0,lookupcache=none` for
-this test only), so every stat is a server round trip.  
-Defaults: `META_FILES=10000` files per thread, `THREADS=16`; `META_DIRS` = one directory per 1000 files.
+Create, stat and delete empty files and directories. `META_NOCACHE=1` mounts with `actimeo=0,lookupcache=none` for this test only (in `NFS_SERVER` mode) so stats hit the server; see [Metadata](../README.md#metadata-test-11). Defaults: `META_FILES=10000`, `THREADS=16`, `META_DIRS` = 1 per 1000 files.
 
 ```bash
 ./benchmarks/nfs/11-metadata.sh $N PODS=4
@@ -161,10 +164,7 @@ Defaults: `META_FILES=10000` files per thread, `THREADS=16`; `META_DIRS` = one d
 ```
 
 ### 14 – AI training (MLPerf Storage style)
-
-All pods read the whole sample dataset in a new random order every epoch, then write their checkpoint shard
-(`CKPT_MODE=sync`, or `async` during the next epoch's reads), and finally read the last checkpoint back.  
-Defaults: `TRAIN_PRESET=resnet50` (100,000 samples of 115k), `EPOCHS=3`, `TRAIN_THREADS=8`, `CKPT_SIZE=8g` per pod.
+Shared export dataset + sync/async checkpoint + restore; see [AI workloads](../README.md#ai-workloads-tests-14-15). Defaults: `TRAIN_PRESET=resnet50`, `EPOCHS=3`, `TRAIN_THREADS=8`, `CKPT_SIZE=8g`.
 
 ```bash
 ./benchmarks/nfs/14-ai-training.sh $N PODS=8
@@ -173,10 +173,7 @@ Defaults: `TRAIN_PRESET=resnet50` (100,000 samples of 115k), `EPOCHS=3`, `TRAIN_
 ```
 
 ### 15 – AI inference
-
-`load`: every pod reads the full model at the same time (cold start); `lookup`: small random reads at queue depth 1
-(RAG / index); `kvcache`: 50/50 read/write of 2m chunks.  
-Defaults: `MODEL_SIZE=16g` in `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="load lookup kvcache"`.
+`load`, `lookup` (QD1), and `kvcache` on the shared export; see [AI workloads](../README.md#ai-workloads-tests-14-15). Defaults: `MODEL_SIZE=16g`, `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="load lookup kvcache"`.
 
 ```bash
 ./benchmarks/nfs/15-ai-inference.sh $N PODS=16
@@ -185,12 +182,7 @@ Defaults: `MODEL_SIZE=16g` in `MODEL_SHARDS=4`, `LOAD_THREADS=16`, `INF_PHASES="
 ```
 
 ### 17 – Find the maximum within the latency target
-
-A pod on every node (`PODS=auto`, `CPU=auto`), `SWEEP_TEST` with a growing load: IODEPTH `1 2 4 … 128` (03/04/07: `1 … 32`) at `THREADS` 16 (8), 5 min per step. It stops when
-the latency target is missed, when two steps gain less than 3%, or when the pods run out of CPU, and prints
-`BEST within target` with the settings of the best step. After a missed target it bisects between the last step
-within it and the first over it (`FIND_REFINE`, 2 more steps). With `NET_GBPS` (Gbit/s of a node NIC) a full client
-NIC stops it too (`NET-LIMITED`).
+IODEPTH ladder `1 … 128` (03/04/07: `1 … 32`), `PODS=auto`, `CPU=auto`, `FIND_REFINE=2`; see [Finding the maximum](../README.md#finding-the-maximum).
 
 ```bash
 ./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=01     # max write IOPS
@@ -203,12 +195,8 @@ NIC stops it too (`NET-LIMITED`).
 ./benchmarks/nfs/17-find-max.sh $N SWEEP_TEST=04 NET_GBPS=25                         # stop when a node's NIC (25 Gbit/s) is full
 ```
 
-### 19 – Latency at fixed shares of the maximum (latency curve)
-
-`SWEEP_TEST` (default 02) runs unlimited first (= 100 %), then once per `CURVE_PCTS` value (default `10 25 50 75 90`)
-with every thread rate-limited to that share of the measured MiB/s. One table, `results/curve-<time>.txt`:
-avg / p50 / p99 / p99.9 at every load. The load where p99 starts to climb (the knee) is the load to plan with.
-Default here: `THREADS=32 IODEPTH=1`. Keep `IODEPTH=1` and raise `THREADS` for more load: with iodepth > 1 the rate limiter sends requests in bursts and elbencho drops some of them from the latency statistics (the run warns).
+### 19 – Latency curve
+Defaults here: `THREADS=32 IODEPTH=1` (keep `IODEPTH=1` to avoid rate-limiter bursts); see [Latency vs. load](../README.md#latency-vs-load-test-19) for the sample table and methodology.
 
 ```bash
 ./benchmarks/nfs/19-latency-curve.sh $N SWEEP_TEST=02 THREADS=32 IODEPTH=1            # 4k random read at 10 25 50 75 90 % of the max
@@ -216,17 +204,8 @@ Default here: `THREADS=32 IODEPTH=1`. Keep `IODEPTH=1` and raise `THREADS` for m
 ./benchmarks/nfs/19-latency-curve.sh $N SWEEP_TEST=05 THREADS=16 IODEPTH=1 CURVE_PCTS="25 50 75 90 95"   # 70/30 mix
 ```
 
-```
-load%     target        ops/s      MiB/s    lat_avg        p50        p99      p99.9 steady    op
-   25         38         9700         38       0.20       0.18       0.45       0.95 ok        READ
-   50         77        19600         77       0.21       0.19       0.52       1.10 ok        READ
-   90        138        35500        138       0.25       0.20       0.95       1.81 ok        READ
-  100        154        39500        154       0.40       0.33       1.28       2.30 ok        READ
-```
-
-### 12 – Sweeps: one value at several steps, one table
-
-`SWEEP_PODS` defaults to `1 2 4 8`, so give it for a fixed pod count too.
+### 12 – Sweeps
+`SWEEP_PODS` defaults to `1 2 4 8` (pass it even for a fixed pod count); see [Sweeps](../README.md#sweeps-test-12).
 
 ```bash
 ./benchmarks/nfs/12-scaling-sweep.sh $N SWEEP_TEST=02 SWEEP_PODS="8 4 2 1"                        # load generators
@@ -243,13 +222,13 @@ load%     target        ops/s      MiB/s    lat_avg        p50        p99      p
 ./benchmarks/run-suite.sh nfs $N PODS=auto
 ./benchmarks/run-suite.sh nfs $N TESTS="01 02 03 04" PODS=auto CONTINUE=1
 
-# the same tests on two systems, side by side (default: find-max on 01 02 03 04; ROUNDS=3 interleaves A/B/A/B)
+# side-by-side comparison (ROUNDS=3 interleaves A/B/A/B)
 ./benchmarks/compare.sh nfs TARGETS="old=10.0.0.10 new=10.0.0.20" NFS_PATH=/export/bench ROUNDS=3
 
 # bundle a run, sweep, or date with SHA-256 MANIFEST (checks for literal secrets)
 ./benchmarks/package.sh benchmarks/results/nfs/02-read-iops/<timestamp>
 
-# only deploy the pods and run elbencho yourself (prints the commands)
+# only deploy the pods and run elbencho yourself
 ./benchmarks/deploy.sh nfs $N PODS=auto
 
 # remove the deployments and volumes of this protocol
