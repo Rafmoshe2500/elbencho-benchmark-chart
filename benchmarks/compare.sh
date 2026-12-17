@@ -27,6 +27,16 @@ set -uo pipefail
 # Arrays that can be empty are expanded as ${a[@]+"${a[@]}"}: with set -u, bash < 4.4 (RHEL/CentOS 7: 4.2)
 # treats a plain "${a[@]}" of an empty array as an unbound variable.
 D=$(cd "$(dirname "$0")" && pwd)
+BENCH_DIR=$D
+# shellcheck source=benchmarks/lib/help.sh
+source "$D/lib/help.sh"
+_HELP_MODE=$(help_flag_in "$@")
+if [ -n "$_HELP_MODE" ]; then
+  _hp=""
+  for _ha in "$@"; do case "$_ha" in -*|*=*) continue ;; *) _hp=$_ha; break ;; esac; done
+  help_compare "$_HELP_MODE" "$_hp"
+  exit 0
+fi
 P=${1:?usage: compare.sh <raw-block|xfs|nfs|s3> TARGETS=\"a=<value> b=<value>\" [ITEMS=...] [KEY=VALUE ...]}; shift
 [ -f "$D/$P/profile.env" ] || { echo "unknown protocol '$P'" >&2; exit 1; }
 TARGETS=""; ITEMS="max:01 max:02 max:03 max:04"; COMPARE_VAR=""; ROUNDS=${ROUNDS:-1}; PROFILE=${PROFILE:-}; PLAN=${PLAN:-0}; args=()

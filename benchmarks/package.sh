@@ -22,6 +22,13 @@ usage() {
   die "usage: package.sh <run dir | sweep id | date> [OUT=<path>] [RESULTS_DIR=<dir>]"
 }
 
+# shellcheck source=benchmarks/lib/help.sh
+source "$BENCH_DIR/lib/help.sh"
+_HELP_MODE=$(help_flag_in "$@")
+if [ -n "$_HELP_MODE" ]; then
+  help_package "$_HELP_MODE"
+  exit 0
+fi
 [ $# -ge 1 ] || usage
 TARGET=$1; shift
 RESULTS_DIR=${RESULTS_DIR:-$BENCH_DIR/results}

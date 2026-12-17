@@ -1,0 +1,211 @@
+# Single source of truth for all benchmark suite parameters.
+# Format: name|default|group|description
+# Printed by --help / --help-adv (benchmarks/lib/help.sh); keep in sync with run.sh, profile.env, tests-*.sh and README.md.
+# Check simple defaults against code:
+#   grep -hE '^[A-Z0-9_]+\|' benchmarks/lib/params.txt | cut -d'|' -f1 | sort -u
+
+# deployment
+PROFILE|(none)|deployment|Named preset: quick, standard or research (benchmarks/profiles/<name>.env)
+PLAN|0|deployment|1 = dry run: print deployment, dataset, commands and estimated time without touching the cluster
+NAMESPACE|elbencho-bench|deployment|Kubernetes namespace for all benchmark resources
+RELEASE_PREFIX|eb|deployment|Helm release prefix (e.g. eb-blk, eb-nfs-single; compare.sh uses cmp-<label>)
+CHART|charts/elbencho|deployment|Path to the elbencho Helm chart
+IMAGE_REPO|chart default|deployment|Override elbencho container image repository (e.g. air-gapped mirror)
+IMAGE_TAG|chart default|deployment|Override elbencho container image tag
+PODS|2 (17/compare: auto)|deployment|Number of elbencho daemon pods, or auto (PODS_PER_NODE per Ready node)
+PODS_PER_NODE|1|deployment|PODS=auto: number of daemon pods scheduled per node
+TOLERATE_ALL|1 if PODS=auto else 0|deployment|1 = tolerate all node taints (includes control-plane nodes)
+SPREAD|preferred|deployment|Daemon placement across nodes: preferred, required, even or none
+NODE_SELECTOR|-|deployment|Node label filter key=value (e.g. node-role/bench=true)
+CPU|- (auto w/ PODS=auto)|deployment|CPU request per daemon pod (e.g. 8), auto (CPU_SHARE% of weakest node), or none
+CPU_SHARE|80|deployment|CPU=auto: percent of each node's free CPU allocated to daemons
+CPU_LIMIT|0|deployment|1 = CPU limit equals request (Guaranteed QoS); 0 = request only (no CFS throttling)
+MEMORY|-|deployment|Memory request and limit per daemon pod (e.g. 16Gi)
+KEEP|1|deployment|1 = keep deployment and volumes after the run; 0 = remove afterwards
+HELM_ARGS|-|deployment|Extra flags passed to helm upgrade --install
+WAIT_TIMEOUT|10m (test 18: 30m)|deployment|Rollout and Helm timeout for pods to become ready
+DETACH|1|deployment|1 = run detached in controller pod (survives lost kubectl/VPN connections)
+POLL|5|deployment|DETACH=1: polling interval in seconds
+RECONNECT_TIMEOUT|3600|deployment|DETACH=1: seconds to retry polling after losing cluster connectivity
+AIO|auto|deployment|Async IO (libaio) mode on file/block: auto, emulate or native
+AIO_MAX_THREADS|1024|deployment|AIO=emulate: maximum emulated thread count per pod
+START_DELAY|auto|deployment|Lead time (s) for paired runs (S3 05-07, test 14 async), or auto (2x dry-run + 10s)
+
+# workload
+THREADS|16/8 (S3: 32/16)|workload|I/O threads per daemon (16 IOPS/05/06/11, 8 tput/07; S3: 32 IOPS, 16 tput/16, 20 mix, 8 pgd)
+IODEPTH|16/4 (S3: 1)|workload|Async queue depth per thread (16 IOPS/06, 8 on 05, 4 tput/07, 1 on 10/11; S3: 1)
+BS|4k/1m (S3 tput: 16m)|workload|Block size per IO (4k IOPS/10, 1m tput; S3 IOPS = OBJ_SIZE, tput part = 16m)
+BS_MIX|per test 05/06/07|workload|Weighted size mix, e.g. 32k:1,64k:1,128k:1 (06: 4k, S3 1k:1,2k:1,4k:1)
+READ_PCT|70|workload|Read percentage in mixed tests 05-07 (S3 splits threads, file/block uses --rwmixpct)
+DURATION|300 (test 18: 600)|workload|Seconds per timed measured phase (also per sweep step)
+LAT_PODS|1|workload|Test 10 (QD1 latency): run on the first N daemons only, or all
+LAT_THREADS|1|workload|Test 10: threads per active daemon
+LAT_IODEPTH|1|workload|Test 10: queue depth per thread
+META_FILES|10000 (S3: 2000)|workload|Test 11 (metadata): files or objects per thread
+META_DIRS|1 per 1000 files|workload|Test 11 (nfs/xfs): directories per thread
+EXTRA_ARGS|-|workload|Extra elbencho arguments appended to measured phases (and their warmup)
+
+# dataset
+DATASET_SIZE|4t (S3 IOPS/mix: 16g)|dataset|Total dataset size across all daemons (split across pods for multi layout)
+DATASET_PODS|PODS|dataset|Override pod count used to split DATASET_SIZE (set automatically by pod sweeps)
+FILE_SIZE|64g|dataset|NFS/XFS: target size of one dataset file (file count follows from DATASET_SIZE)
+PREPARE|auto|dataset|Dataset prepare mode: auto (marker + verification), always, or never
+PREP_THREADS|8 (AI: 16)|dataset|Threads per daemon used when writing/preparing the dataset
+PRECOND|fill|dataset|raw-block/xfs preconditioning: none, fill, seq2x (2x 128k), or steady (SNIA SSS PTS)
+PRECOND_BS|4k|dataset|PRECOND=steady: random-write block size (>= 512 bytes)
+PRECOND_ROUND_S|60|dataset|PRECOND=steady: seconds per random-write round
+PRECOND_MAX_ROUNDS|25|dataset|PRECOND=steady: maximum number of rounds (SNIA window requires >= 5)
+IOPS_COVER_MIN|20|dataset|IOPS tests: warn if random IO cycles through the dataset faster than this (minutes)
+STORAGE_CACHE|-|dataset|Storage system cache size (DRAM/NVRAM + SSD tier), e.g. 512g
+CACHE_FACTOR|2|dataset|Dataset should be at least CACHE_FACTOR x STORAGE_CACHE
+CACHE_CHECK|warn|dataset|Action when dataset < CACHE_FACTOR x STORAGE_CACHE: warn, fail or off
+BLOCKVARPCT|- (100)|dataset|% of each written block filled with random data (100=incompressible, 50=~2:1, 0=dedup)
+WRITE_MODE|overwrite|dataset|Write tests (03 file, 01/03/09 S3): overwrite existing dataset or fresh new files/keys
+
+# measurement quality
+WARMUP|30 (test 18: 0)|measurement quality|Seconds of unmeasured load before each timed measured phase (0 = off)
+COOLDOWN|0|measurement quality|Seconds to wait between a write/prepare phase and a following read/mixed phase (0 = off)
+COOLDOWN_CMD|-|measurement quality|Host command polled until exit 0 or COOLDOWN timeout (requires COOLDOWN > 0)
+REPEATS|1|measurement quality|Run measured part N times (tests 01-11, 16, sweeps 12/17); report median/min/max/CoV
+STEADY_COV|10|measurement quality|Mark phase unsteady when per-interval rate CoV exceeds this % (also REPEATS spread)
+STEADY_DRIFT|10|measurement quality|Mark phase unsteady when last-vs-first third drift exceeds this %
+SKEW_MAX_PCT|125|measurement quality|PODS > 1: warn when fastest/slowest daemon IOPS (--svcminmax) exceeds this % (>= 100)
+LAT|1|measurement quality|1 = collect latency and percentiles (p50, p99, p99.9, p99.99)
+CLIENT_CPU|1|measurement quality|1 = measure daemon CPU (cgroup) and network during measured phases
+CPU_SAMPLE_PODS|64|measurement quality|Maximum number of evenly spread pods sampled for CPU when PODS is larger
+LIVE_INT|auto (1000-5000 ms)|measurement quality|Live sample interval in ms (~30 samples/phase) for console and <phase>.live
+
+# limits/verdicts
+LAT_READ|2/5 (S3: 30/90)|limits/verdicts|Read latency target avg/p99 in ms (e.g. 2/5, -/5 for p99 only, empty = off)
+LAT_WRITE|2/10 (NFS 5/15, S3 30/90)|limits/verdicts|Write latency target avg/p99 in ms (empty = off)
+TPUT_LAT_FACTOR|10 (S3: 1)|limits/verdicts|Latency target multiplier for large-block tests 03, 04 and 07
+CLIENT_CPU_MAX|80|limits/verdicts|Busiest daemon CPU % at or above which a run is marked CLIENT-LIMITED
+
+# network
+NET_GBPS|-|network|Node NIC speed in Gbit/s (e.g. 25); unset = report traffic without judging
+NET_MAX_PCT|80|network|Busiest node % of NET_GBPS (1..100) at or above which a run is NET-LIMITED
+NET_IFACE|-|network|Specific node network interface to measure (e.g. bond0); default = busiest
+
+# sweeps/curve
+SWEEP_TEST|02|sweeps/curve|Base test ID run by tests 12, 17 and 19 (12/17: 01-11, 16; 19: 01-09, 16)
+SWEEP_PODS|12: "1 2 4 8"; 17: PODS|sweeps/curve|Space-separated pod counts for tests 12 and 17
+SWEEP_PODS_PER_NODE|-|sweeps/curve|Daemons per node list (requires SWEEP_PODS=auto), e.g. "1 2 4"
+SWEEP_THREADS|17 S3: 8..256 / 2..64|sweeps/curve|Space-separated THREADS values per pod
+SWEEP_IODEPTH|17: 1..128 / 1..32|sweeps/curve|Space-separated IODEPTH values per thread
+SWEEP_NCONNECT|-|sweeps/curve|NFS only: space-separated NCONNECT values, e.g. "1 4 8 16"
+SWEEP_DATASET_SIZE|-|sweeps/curve|Space-separated DATASET_SIZE values (cache cliff sweep), e.g. "100g 400g 1600g"
+SWEEP_METRIC|ops (03/04: mibs)|sweeps/curve|Deciding metric for BEST/flat detection: ops or mibs
+SWEEP_S3_DATASET|same|sweeps/curve|S3 THREADS read sweeps: same (re-prep per step) or subset (prep once for max threads)
+SWEEP_TAG|-|sweeps/curve|Optional suffix added to sweep-<id> / curve-<id> output filenames
+FIND_STOP|17: 1; 12: 0|sweeps/curve|1 = stop ladder on over-target, CLIENT-LIMITED, NET-LIMITED, flat or clamped
+FIND_REFINE|17: 2; 12: 0|sweeps/curve|Bisection steps between last ok and first over-target step
+MIN_GAIN|3|sweeps/curve|Minimum % gain over best-so-far before a step counts as flat (2 flat stops ladder)
+CURVE_PCTS|10 25 50 75 90|sweeps/curve|Test 19: target load percentages (1..100) of the unlimited 100% run
+
+# S3
+S3_ENDPOINT|- (required)|S3|S3 endpoint URL(s), comma-separated (e.g. http://minio:9000)
+S3_REGION|-|S3|Optional S3 region
+S3_SECRET_NAME|-|S3|Existing Secret with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+S3_ACCESS_KEY|-|S3|Access key (with S3_SECRET_KEY) when not using S3_SECRET_NAME
+S3_SECRET_KEY|-|S3|Secret key (stored in K8s Secret, never written to results)
+BUCKET_PREFIX|elbencho|S3|Prefix for buckets (<prefix>-1..N, -single, -mix, -ai, -matrix)
+BUCKETS|4|S3|Number of buckets for multi-bucket tests
+OBJ_SIZE|4k (03/04/16: 256m)|S3|Object size (object count per thread follows from DATASET_SIZE)
+RANGE_BS|64k:1,1m:2,8m:1|S3|Test 16: weighted byte-range GET sizes
+
+# S3 matrix
+MATRIX_PLAN|0|S3 matrix|Alias for PLAN=1 (show matrix plan without running)
+MATRIX_MODE|time|S3 matrix|Test 18: time (loop PUT/GET for DURATION, cap DELETE) or count (each object once)
+MATRIX_DELETE|per-cell|S3 matrix|Test 18: per-cell (PUT/GET/DEL per cell) or end (all PUT/GET first, then all DEL)
+MATRIX_PODS|1 4 16 64 256 1024|S3 matrix|Test 18: pod counts in the matrix grid
+MATRIX_THREADS|1 2 4 8 16 32|S3 matrix|Test 18: threads per pod in the matrix grid
+MATRIX_SIZES|large small|S3 matrix|Test 18: object size classes to run
+MATRIX_LARGE|1m-4m|S3 matrix|Test 18: random size range for the large class
+MATRIX_SMALL|3k-4k|S3 matrix|Test 18: random size range for the small class
+MATRIX_LARGE_OBJS|10|S3 matrix|Test 18: large objects per thread (clamped to MIN..MAX)
+MATRIX_LARGE_MIN|500|S3 matrix|Test 18: minimum large objects per cell
+MATRIX_LARGE_MAX|100000|S3 matrix|Test 18: maximum large objects per cell
+MATRIX_SMALL_OBJS|50|S3 matrix|Test 18: small objects per thread (clamped to MIN..MAX)
+MATRIX_SMALL_MIN|5000|S3 matrix|Test 18: minimum small objects per cell
+MATRIX_SMALL_MAX|300000|S3 matrix|Test 18: maximum small objects per cell
+MATRIX_SEED|42|S3 matrix|Test 18: RNG seed for treefile object sizes
+MATRIX_RESUME|-|S3 matrix|Test 18: matrix-<id> to resume (skips completed non-failed cells/phases)
+MATRIX_TAG|-|S3 matrix|Test 18: optional suffix for matrix-<id> filenames
+OBJ_CLASS|large|S3 matrix|Test pgd (single matrix cell): large or small
+PGD_PHASES|all|S3 matrix|Test pgd: all, put-get or delete
+STORAGE_LAT_CMD|-|S3 matrix|Command printing "avg p50 p90 p99" ms of storage-side latency per phase
+PROM_URL|-|S3 matrix|Prometheus base URL for storage-side latency queries (requires curl)
+PROM_UNIT|s|S3 matrix|Unit returned by PROM_Q_* queries: s, ms or us
+PROM_TOKEN|-|S3 matrix|Optional bearer token for PROM_URL (redacted from logs/bundles)
+PROM_INSECURE|0|S3 matrix|1 = pass -k to curl for self-signed Prometheus TLS
+PROM_Q_AVG|-|S3 matrix|PromQL for average latency (%API%, %api%, %op%, %range% placeholders)
+PROM_Q_P50|-|S3 matrix|PromQL for p50 latency
+PROM_Q_P90|-|S3 matrix|PromQL for p90 latency
+PROM_Q_P99|-|S3 matrix|PromQL for p99 latency
+STORAGE_LAT_WAIT|30|S3 matrix|Seconds to wait after a cell before querying storage-side latency
+
+# NFS
+NFS_SERVER|-|NFS|NFS server IP/hostname (with NFS_PATH; chart creates static PV)
+NFS_PATH|/|NFS|NFS export path on NFS_SERVER
+NFS_STORAGE_CLASS|-|NFS|Alternative to NFS_SERVER: existing RWX NFS StorageClass
+NFS_VERS|4.1|NFS|NFS protocol version: 3, 4.0, 4.1 or 4.2
+NCONNECT|8|NFS|TCP connections per NFS mount (0 = omit; restarts daemons on change)
+RSIZE|1048576|NFS|NFS read transfer size in bytes
+WSIZE|1048576|NFS|NFS write transfer size in bytes
+NFS_EXTRA_OPTS|hard|NFS|Comma-separated extra NFS mount options
+META_NOCACHE|1|NFS|Test 11 (NFS_SERVER): mount with actimeo=0,lookupcache=none
+
+# block
+STORAGE_CLASS|- (required)|block|StorageClass name (raw-block: volumeMode Block; xfs: formats as XFS)
+PVC_SIZE|auto (NFS: 500Gi)|block|Volume size per daemon (or shared volume); larger existing volumes are reused
+ACCESS_MODE|ReadWriteOnce|block|PVC access mode (ReadWriteMany allows tests 08/09 across nodes)
+
+# AI
+TRAIN_PRESET|resnet50|AI|Test 14: resnet50, cosmoflow, unet3d or custom
+TRAIN_SAMPLES|per preset|AI|Test 14: number of sample files (100000/4000/80/10000)
+TRAIN_SAMPLE_SIZE|per preset|AI|Test 14: sample size (115k/2867k/147m/1m)
+TRAIN_SIZE_MIX|-|AI|Test 14: weighted sample size mix, e.g. 64k:1,128k:2,256k:1
+EPOCHS|3|AI|Test 14: number of training epochs
+TRAIN_THREADS|8|AI|Test 14: data-loader reader threads per pod
+TRAIN_BS|1m (S3: 16m)|AI|Test 14: read block size
+TRAIN_DIRECT|1|AI|Test 14 (NFS): 1 = O_DIRECT with --treeroundup 4096
+TRAIN_REQUIRED_MIBS|-|AI|Test 14: target MiB/s per pod (emulates accelerator demand, reports keep-up %)
+CKPT_SIZE|8g|AI|Test 14: checkpoint shard size per pod
+CKPT_THREADS|8|AI|Test 14: checkpoint writer threads per pod
+CKPT_BS|4m (S3: 16m)|AI|Test 14: checkpoint write block size
+CKPT_EVERY|1|AI|Test 14: write checkpoint every N epochs (0 = never)
+CKPT_MODE|sync|AI|Test 14: sync (blocks training) or async (overlaps with next epoch read)
+RESTORE|1|AI|Test 14: 1 = read the last checkpoint back at the end
+INF_PHASES|load lookup kvcache|AI|Test 15: space-separated inference phases to run
+MODEL_SIZE|16g|AI|Test 15 (load): total model size read by every replica
+MODEL_SHARDS|4|AI|Test 15 (load): number of model shard files/objects
+LOAD_THREADS|16|AI|Test 15 (load): parallel reader threads per replica
+LOAD_BS|4m (S3: 16m)|AI|Test 15 (load): read block size
+LOAD_DIRECT|1|AI|Test 15 (load, NFS): 1 = O_DIRECT
+INDEX_SIZE|8g|AI|Test 15 (lookup, NFS): shared index total size
+LOOKUP_BS_MIX|4k:1,16k:1,64k:1|AI|Test 15 (lookup, NFS): weighted random-read block sizes
+LOOKUP_OBJ_SIZE|64k|AI|Test 15 (lookup, S3): object size
+LOOKUP_OBJECTS|2000|AI|Test 15 (lookup, S3): objects per thread
+LOOKUP_THREADS|8|AI|Test 15 (lookup): reader threads per replica
+KV_SIZE|16g|AI|Test 15 (kvcache, NFS): shared KV-cache offload size
+KV_BS|2m|AI|Test 15 (kvcache): chunk/object size
+KV_OBJECTS|200|AI|Test 15 (kvcache, S3): objects per thread
+KV_THREADS|8|AI|Test 15 (kvcache): worker threads per pod
+KV_IODEPTH|4|AI|Test 15 (kvcache, NFS): queue depth per thread
+
+# output
+RESULTS_DIR|benchmarks/results|output|Directory where run folders, summary.csv and sweep/compare tables are saved
+LIVE|1|output|1 = print live progress lines during each phase; 0 = --nolive
+REPEAT_ID|rep-<ts>-<proto>-<test>|output|Shared identifier linking runs of one REPEATS series
+OUT|auto|output|package.sh: output archive path (.tar.gz) or staging dir (when tar is absent)
+
+# suite/compare/cleanup
+TESTS|all (quick: sanity)|suite/compare/cleanup|run-suite.sh: numbers, wrapper names, globs (read-*), or aliases (all sanity iops bw throughput latency mixed)
+CONTINUE|0 (test 18: 1)|suite/compare/cleanup|1 = continue after a failed test (run-suite.sh) or matrix cell (test 18)
+TARGETS|- (required)|suite/compare/cleanup|compare.sh: space-separated <label>=<value> entries (value sets COMPARE_VAR)
+COMPARE_VAR|per protocol|suite/compare/cleanup|compare.sh: STORAGE_CLASS (block/xfs), NFS_SERVER (nfs), or S3_ENDPOINT (s3)
+ITEMS|max:01 max:02 max:03 max:04|suite/compare/cleanup|compare.sh: max:NN (find-max) or NN (fixed single run)
+ROUNDS|1|suite/compare/cleanup|compare.sh: interleaved rounds (N > 1 reports median, CoV and significance)
+ARGS_<label>|-|suite/compare/cleanup|compare.sh: extra KEY=VALUE overrides applied only to target <label>
+RELEASES|all of protocol|suite/compare/cleanup|cleanup.sh: override Helm release name(s) to remove
+DELETE_NAMESPACE|0|suite/compare/cleanup|cleanup.sh: 1 = also delete NAMESPACE after removing releases

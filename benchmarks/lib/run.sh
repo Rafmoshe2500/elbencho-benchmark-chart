@@ -103,7 +103,17 @@ slo_text() {   # slo_text <test>
   echo "read ${r:-no target}; write ${w:-no target} (ms)"
 }
 
-[ $# -ge 2 ] || die "usage: run.sh <nfs|xfs|raw-block|s3> <test-id> [KEY=VALUE ...]"
+# shellcheck source=benchmarks/lib/help.sh
+source "$BENCH_DIR/lib/help.sh"
+_HELP_MODE=$(help_flag_in "$@")
+if [ -n "$_HELP_MODE" ]; then
+  _hp=(); for _ha in "$@"; do
+    case "$_ha" in -*|*=*) continue ;; *) _hp+=("$_ha") ;; esac
+  done
+  help_run "$_HELP_MODE" "${_hp[0]:-}" "${_hp[1]:-}"
+  exit 0
+fi
+[ $# -ge 2 ] || die "usage: run.sh <nfs|xfs|raw-block|s3> <test-id> [KEY=VALUE ...] (use --help for options)"
 PROTO=$1; TEST=$2; shift 2
 for kv in "$@"; do
   [[ $kv == *=* ]] || die "arguments must be KEY=VALUE, got '$kv'"

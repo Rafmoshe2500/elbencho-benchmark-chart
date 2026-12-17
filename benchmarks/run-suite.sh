@@ -8,6 +8,16 @@
 # CONTINUE=1: go on with the next test after a failed one.
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
+BENCH_DIR=$D
+# shellcheck source=benchmarks/lib/help.sh
+source "$D/lib/help.sh"
+_HELP_MODE=$(help_flag_in "$@")
+if [ -n "$_HELP_MODE" ]; then
+  _hp=""
+  for _ha in "$@"; do case "$_ha" in -*|*=*) continue ;; *) _hp=$_ha; break ;; esac; done
+  help_suite "$_HELP_MODE" "$_hp"
+  exit 0
+fi
 P=${1:?usage: run-suite.sh <protocol> [TESTS=\"01 02\"] [KEY=VALUE ...]}; shift
 if [ ! -f "$D/$P/profile.env" ]; then
   echo "unknown protocol '$P' (valid: nfs xfs raw-block s3)" >&2
