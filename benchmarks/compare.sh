@@ -29,18 +29,25 @@ set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 P=${1:?usage: compare.sh <raw-block|xfs|nfs|s3> TARGETS=\"a=<value> b=<value>\" [ITEMS=...] [KEY=VALUE ...]}; shift
 [ -f "$D/$P/profile.env" ] || { echo "unknown protocol '$P'" >&2; exit 1; }
-TARGETS=""; ITEMS="max:01 max:02 max:03 max:04"; COMPARE_VAR=""; ROUNDS=${ROUNDS:-1}; args=()
+TARGETS=""; ITEMS="max:01 max:02 max:03 max:04"; COMPARE_VAR=""; ROUNDS=${ROUNDS:-1}; PROFILE=${PROFILE:-}; args=()
 for kv in "$@"; do
   case $kv in
     TARGETS=*) TARGETS=${kv#*=} ;;
     ITEMS=*) ITEMS=${kv#*=} ;;
     COMPARE_VAR=*) COMPARE_VAR=${kv#*=} ;;
     ROUNDS=*) ROUNDS=${kv#*=} ;;
+    PROFILE=*) PROFILE=${kv#*=}; args+=("$kv") ;;
     ARGS_*=*) k=${kv%%=*}; printf -v "CMP_ARGS_${k#ARGS_}" '%s' "${kv#*=}" ;;
     *=*) args+=("$kv") ;;
     *) echo "arguments must be KEY=VALUE, got '$kv'" >&2; exit 1 ;;
   esac
 done
+BENCH_DIR=$D
+# shellcheck source=benchmarks/lib/profile.sh
+source "$D/lib/profile.sh"
+if [ -n "$PROFILE" ]; then
+  load_profile validate "$PROFILE" || exit 1
+fi
 [[ $ROUNDS =~ ^[1-9][0-9]*$ ]] || { echo "ROUNDS must be a positive integer >= 1, got '$ROUNDS'" >&2; exit 1; }
 [ -n "$COMPARE_VAR" ] || case $P in raw-block|xfs) COMPARE_VAR=STORAGE_CLASS ;; nfs) COMPARE_VAR=NFS_SERVER ;; s3) COMPARE_VAR=S3_ENDPOINT ;; esac
 [ -n "$TARGETS" ] || { echo "set TARGETS=\"<label>=<$COMPARE_VAR> <label>=<$COMPARE_VAR>\"" >&2; exit 1; }
@@ -52,6 +59,14 @@ case $P in raw-block) PS=blk ;; *) PS=$P ;; esac
 labels=(); for t in $TARGETS; do
   l=${t%%=*}; [[ $l =~ ^[A-Za-z0-9]+$ ]] && [ "$t" != "$l" ] || { echo "bad TARGETS entry '$t' (want <label>=<value>)" >&2; exit 1; }
   labels+=("$l")
+done
+for l in "${labels[@]}"; do
+  xv="CMP_ARGS_$l"
+  for kv in ${!xv:-}; do
+    if [[ $kv == PROFILE=* ]]; then
+      load_profile validate "${kv#PROFILE=}" || exit 1
+    fi
+  done
 done
 rel_of() { local r; r=$(printf 'cmp-%s' "$1" | tr 'A-Z' 'a-z'); echo "$r-$PS $r-$PS-single"; }
 scale_down() {   # all compare releases except the one of label $1

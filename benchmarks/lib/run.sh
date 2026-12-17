@@ -110,6 +110,9 @@ for kv in "$@"; do
   export "${kv?}"
 done
 [ -f "$BENCH_DIR/$PROTO/profile.env" ] || die "unknown protocol '$PROTO'"
+# shellcheck source=benchmarks/lib/profile.sh
+source "$BENCH_DIR/lib/profile.sh"
+load_profile run
 USER_THREADS=${THREADS:-}; USER_BS=${BS:-}; USER_IODEPTH=${IODEPTH:-}; USER_DURATION=${DURATION:-}
 command -v kubectl >/dev/null || die "kubectl not found"
 command -v helm >/dev/null || die "helm not found"
@@ -1019,7 +1022,7 @@ case "$SPREAD" in preferred|required|even|none) ;; *) die "SPREAD must be prefer
 
 # Record all parameters of this run (shared list also used by env.json; never includes literal secrets)
 PARAM_KEYS=(
-  PROTO TEST TNAME LAYOUT NAMESPACE REL PODS THREADS IODEPTH BS BS_MIX READ_PCT DURATION
+  PROTO TEST TNAME LAYOUT PROFILE NAMESPACE REL PODS THREADS IODEPTH BS BS_MIX READ_PCT DURATION
   FILES FILE_SIZE PVC_SIZE STORAGE_CLASS NFS_SERVER NFS_PATH NFS_STORAGE_CLASS NFS_VERS NCONNECT
   RSIZE WSIZE NFS_EXTRA_OPTS S3_ENDPOINT S3_REGION BUCKET_PREFIX BUCKETS OBJ_SIZE OBJECTS
   MIX_OBJECTS META_DIRS META_FILES EXTRA_ARGS SPREAD CPU CPU_LIMIT MEMORY
