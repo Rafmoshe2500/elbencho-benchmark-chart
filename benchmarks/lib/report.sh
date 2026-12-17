@@ -28,7 +28,7 @@ report_checks() {
   fi
   # the per-phase checks come from summary.csv
   awk -F, -v dir="$RUN_DIR" -v sk="$SKEW_MAX_PCT" -v cm="$CLIENT_CPU_MAX" -v nm="$NET_MAX_PCT" -v nic="${NET_GBPS:-}" \
-      -v scov="$STEADY_COV" -v sdr="$STEADY_DRIFT" '
+      -v scov="$STEADY_COV" -v sdr="$STEADY_DRIFT" -v want="$READ_PCT" -v fam="$FAMILY" '
     function th(v,   s) { if (v=="") return "-"; v=sprintf("%.0f", v); s=""
       while (length(v) > 3) { s="," substr(v, length(v)-2) s; v=substr(v, 1, length(v)-3) } return v s }
     NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
@@ -37,7 +37,10 @@ report_checks() {
       s=$(h["steady"]); if (s=="ok") sok++; else if (s=="unsteady") { sun++; su=su (su==""?"":"; ") ph " CoV " $(h["steady_cov_pct"]) "%, drift " $(h["steady_drift_pct"]) "%" }
       x=$(h["svc_skew_pct"]); if (x!="" && x+0>skv) { skv=x+0; skp=ph; skmin=$(h["svc_iops_min"]); skmax=$(h["svc_iops_max"]) }
       c=$(h["client_cpu_pct"]); if (c!="" && c+0>=cpu+0) { cpu=c; cpp=ph }
-      n=$(h["net_gbps_node"]); if (n!="" && n+0>=ng+0) { ng=n; np=$(h["net_pct"]) } }
+      n=$(h["net_gbps_node"]); if (n!="" && n+0>=ng+0) { ng=n; np=$(h["net_pct"]) }
+      # mixes: the real share of read requests (file / block: --rwmixpct; S3: two runs, mix-read + mix-write)
+      if ($(h["read_iops"])!="") { rr+=$(h["read_iops"]); ww+=$(h["iops"]) }
+      else if (ph=="mix-read") rr+=$(h["total_iops"]); else if (ph=="mix-write") ww+=$(h["total_iops"]) }
     END {
       if (sun) printf "WARN\tsteady state\t%s  (limits: CoV %s%%, drift %s%%)\n", su, scov, sdr
       else if (sok) printf "OK\tsteady state\tthe rate stayed level in every phase\n"
@@ -48,7 +51,10 @@ report_checks() {
       else printf "--\tclient CPU\tnot sampled (CLIENT_CPU=0)\n"
       if (np!="" && nic!="") printf "%s\tclient network\tbusiest node %s Gbit/s = %s%% of NET_GBPS=%s  (limit %s%%)\n", (np+0>=nm+0 ? "FAIL" : "OK"), ng, np, nic, nm
       else if (ng!="") printf "--\tclient network\tbusiest node %s Gbit/s (set NET_GBPS=<NIC Gbit/s> to check the limit)\n", ng
-      else printf "--\tclient network\tnot measured\n" }' "$RESULTS_DIR/summary.csv"
+      else printf "--\tclient network\tnot measured\n"
+      if (rr+ww>0) { sh=100*rr/(rr+ww); d=sh-want; if (d<0) d=-d
+        printf "%s\tmix ratio\treads are %.1f%% of the requests, writes %.1f%% (READ_PCT=%s)%s\n",(d>5 ? "WARN" : "OK"), sh, 100-sh, want,
+          (d>5 && fam=="s3" ? " - S3 splits the threads, not the requests: the NOTE above gives the READ_PCT for the wanted mix" : "") } }' "$RESULTS_DIR/summary.csv"
   # dataset: how often the IOPS tests go through it, and the storage cache
   if [ -n "$cover" ]; then
     local cw cs
@@ -83,7 +89,8 @@ final_report() {
     function hb(b) { if (b=="" || b!~/^[0-9]+$/) return b; if (b%1048576==0) return (b/1048576) "m"; if (b%1024==0) return (b/1024) "k"; return b }
     function line(c) { s=""; for (i=0;i<W;i++) s=s c; print s }
     function row(p, o, io, mb, a, p50, p99, p999, st, sk) {
-      printf "  %-17s %-8s %12s %9s %9s %9s %9s %9s  %-8s %6s\n", p, o, io, mb, a, p50, p99, p999, st, sk }
+      s=sprintf("  %-17s %-8s %12s %9s %9s %9s %9s %9s  %-8s %6s", p, o, io, mb, a, p50, p99, p999, st, sk)
+      sub(/ +$/, "", s); print s }
     BEGIN { W=104 }
     NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
     $(h["run_dir"])!=dir || $(h["phase"]) ~ /^(prepare|precond|mkbucket)/ { next }

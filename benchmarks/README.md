@@ -1075,6 +1075,7 @@ How to read it:
   | client network | busiest node ≥ `NET_MAX_PCT` % of `NET_GBPS` (FAIL: NET-LIMITED) | spread over more nodes |
   | dataset reuse | IOPS tests go through the dataset faster than `IOPS_COVER_MIN` min (WARN) | the `DATASET_SIZE` it prints |
   | storage cache | dataset < `CACHE_FACTOR` x `STORAGE_CACHE`, or the cache size unknown (WARN) | larger dataset / set `STORAGE_CACHE` |
+  | mix ratio (05-07) | the real share of read requests is more than 5 points off `READ_PCT` (WARN; S3 only - file / block mix every thread exactly) | the `READ_PCT` the S3 NOTE suggests |
 - **VERDICT** - `CLIENT-LIMITED` / `NET-LIMITED` (not a storage result), else `OVER THE LATENCY TARGET` /
   `WITHIN THE LATENCY TARGET` / `MEASURED (no latency target set)`; `caution` lists the checks that warned.
 
@@ -1305,6 +1306,15 @@ A `fresh` run that finishes the whole dataset before `DURATION` says so: raise `
 measurement. The read tests prepare their dataset again after an nfs / xfs `fresh` run.
 
 ## How the 70/30 mixes work
+
+**Any ratio, not only 70/30:** `READ_PCT=<1..99>` sets the share of reads (default 70), e.g. 50/50 or 90/10:
+```
+./benchmarks/raw-block/06-mix70-4k.sh STORAGE_CLASS=fast-block READ_PCT=50
+./benchmarks/s3/05-mix70-32k-128k.sh S3_ENDPOINT=https://s3.example READ_PCT=90
+```
+The test names keep "70" (they name the default); the ratio of the run is in `params.env`, in the command
+(`--rwmixpct 50`) and in the `mix ratio` line of the final report, which shows the share that was really reached.
+
 - **Files / block devices:** `--rwmixpct 70` makes every thread do 70% reads and 30% writes, at random offsets.
   `-b 32k:1,64k:1,128k:1` picks the size of every I/O from the weighted list (needs elbencho ≥ 3.2.1).
 - **S3:** elbencho does not allow `--rwmixpct` with S3, and `--rwmixthr` cannot be combined with mixed object

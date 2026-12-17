@@ -150,6 +150,7 @@ case "$TEST" in
   11)          : "${THREADS:=16}"; : "${IODEPTH:=1}" ;;
 esac
 : "${READ_PCT:=70}"
+[[ $READ_PCT =~ ^[0-9]+$ ]] && [ "$READ_PCT" -ge 1 ] && [ "$READ_PCT" -le 99 ] || die "READ_PCT must be a whole percent 1..99 (reads in the mixes 05-07; 0 / 100 = use the write / read tests), got '$READ_PCT'"
 # S3: concurrency comes from threads (one request in flight per thread by default) and the
 # "block" of the IOPS tests is the object size; throughput tests use 16 MiB multipart parts.
 if [ "$FAMILY" = s3 ]; then
