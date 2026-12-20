@@ -22,6 +22,31 @@ dataset_bytes() {
 }
 dataset_hint() { echo "Raise DATASET_SIZE."; }
 
+# S3 mixes 05-07, two ways to mix object sizes:
+#   tree : ONE reader and ONE writer run over an object list (treefile) of every object: exact size mix per request.
+#          Every elbencho run loads the whole list into every daemon (~100 B RAM per object, ~5 s per million), so it
+#          does not scale: 500g of 1-4k objects = 225 million entries = ~21 GiB RAM per daemon instance.
+#   split: per object size of BS_MIX, its own reader run and writer run over plain -n/-N objects (no list: setup and
+#          memory do not grow with the dataset), all started in the same second on 2 x <sizes> service instances.
+#          The threads are split by the weights of BS_MIX; the request share of each size is reported (SIZES line).
+#   auto : tree up to MIX_TREE_MAX objects, split above.
+MIX_SPLIT=0
+if [[ $TEST =~ ^0[5-7]$ ]]; then
+  case "$MIX_MODE" in
+    tree) ;;
+    split) MIX_SPLIT=1 ;;
+    auto) [ "${MIX_OBJECTS:-0}" -gt "$MIX_TREE_MAX" ] && MIX_SPLIT=1 ;;
+  esac
+  if [ "$MIX_SPLIT" = 1 ]; then
+    MIX_K=$(printf '%s\n' "${BS_MIX//,/$'\n'}" | grep -c .)
+    [ "$(printf '%s\n' "${BS_MIX//,/$'\n'}" | cut -d: -f1 | sort -u | grep -c .)" = "$MIX_K" ] \
+      || die "MIX_MODE=split: every size of BS_MIX must be given once, got '$BS_MIX'"
+    INSTANCES=$((2 * MIX_K)); BOTH_ACTIVE=1
+    log "mix mode: split ($MIX_OBJECTS objects$([ "$MIX_MODE" = auto ] && echo " > MIX_TREE_MAX=$MIX_TREE_MAX")$([ "$MIX_MODE" = split ] && echo ", MIX_MODE=split")): one reader and one writer run per object size, $INSTANCES service instances per pod"
+  fi
+  [ "${PLAN:-0}" = 1 ] || echo "MIX_MODE_RUN=$([ "$MIX_SPLIT" = 1 ] && echo split || echo tree)" >> "$RUN_DIR/params.env"
+fi
+
 if [ "$LAYOUT" = single ]; then BUCKETS_PATH="$BUCKET_PREFIX-single"
 else BUCKETS_PATH="$BUCKET_PREFIX-[1-$BUCKETS]"; fi
 TIMED=(--timelimit "$DURATION" --infloop)
@@ -73,8 +98,8 @@ s3_verify_ranks() {   # s3_verify_ranks <prefix-with-trailing-slash> <n_obj_per_
   local pfx=$1 n=$2 ranks=$3 lr lf b1 b2
   lr=$(( ranks - 1 )); if [ "$lr" -lt 0 ]; then lr=0; fi
   lf=$(( n - 1 )); if [ "$lf" -lt 0 ]; then lf=0; fi
-  b1=$(s3_bucket_for_rank 0)
-  b2=$(s3_bucket_for_rank "$lr")
+  b1=${S3_VERIFY_BUCKET:-$(s3_bucket_for_rank 0)}
+  b2=${S3_VERIFY_BUCKET:-$(s3_bucket_for_rank "$lr")}
   s3_stat_paths "$b1/${pfx}r0/d0/r0-f0" "$b2/${pfx}r${lr}/d0/r${lr}-f${lf}"
 }
 
@@ -132,6 +157,7 @@ prepare_tput() {
 # sizes. So readers (READ_PCT % of THREADS) and writers run as two coordinated elbencho runs that
 # start at the same second, against two service instances in every daemon pod (ports 1611/1612).
 mix_test() {
+  [ "$MIX_SPLIT" = 1 ] && { mix_split_test; return; }
   # custom tree mode supports a single bucket only -> the mix tests use "<BUCKET_PREFIX>-mix"
   local tree=$REMOTE_DIR/tree.txt prefix="mix-$TEST" maxb
   BUCKETS_PATH="$BUCKET_PREFIX-mix"
@@ -195,6 +221,67 @@ mix_test() {
       || warn "cleanup failed: objects under $BUCKETS_PATH/$prefix/w/ stay (remove them with your S3 tools)"
   else
     log "MIX_CLEANUP=0: the objects the writers created stay under $BUCKETS_PATH/$prefix/w/"
+  fi
+  return $rc
+}
+
+# Split mode (see MIX_MODE): per size class i of BS_MIX a dataset <bucket>/mix-NN/r/c<size>/ of plain objects
+# (-n 1 -N n_i -s size), read with random whole-object GETs; writers PUT new keys under mix-NN/w/c<size>/.
+# Readers and writers of every class run at the same time on their own service instance of every daemon.
+# The object names belong to the global thread number, so a class is prepared with the threads that read it.
+mix_hosts_var() { [ "$1" = 0 ] && echo ELBENCHO_HOSTS || echo "ELBENCHO_HOSTS_$(( $1 + 1 ))"; }
+mix_split_test() {
+  local prefix="mix-$TEST" B="$BUCKET_PREFIX-mix" e w W=0 i nc
+  local szs=() szb=() wts=() rtk=() wtk=() nk=() nwk=()
+  for e in ${BS_MIX//,/ }; do
+    szs+=("${e%%:*}"); szb+=("$(to_bytes "${e%%:*}")"); w=${e#*:}; [ "$w" = "$e" ] && w=1; wts+=("$w"); W=$((W + w))
+  done
+  nc=${#szs[@]}
+  BUCKETS_PATH=$B
+  eb mkbucket-mix 0 ELBENCHO_HOSTS -d -t 1 "$B"
+  local rt=$(( (THREADS * READ_PCT + 50) / 100 )); [ "$rt" -lt 1 ] && rt=1
+  local wt=$(( THREADS - rt )); [ "$wt" -lt 1 ] && wt=1
+  for i in "${!szs[@]}"; do
+    rtk[i]=$(( (rt * wts[i] + W / 2) / W )); [ "${rtk[i]}" -ge 1 ] || rtk[i]=1
+    wtk[i]=$(( (wt * wts[i] + W / 2) / W )); [ "${wtk[i]}" -ge 1 ] || wtk[i]=1
+    nk[i]=$(( MIX_OBJECTS * wts[i] / W / (PODS * rtk[i]) )); [ "${nk[i]}" -ge 1 ] || nk[i]=1
+    nwk[i]=$(( MIX_OBJECTS * wts[i] / W / (PODS * wtk[i]) )); [ "${nwk[i]}" -ge 1 ] || nwk[i]=1
+  done
+  log "split mix: $nc sizes; per daemon readers $(for i in "${!szs[@]}"; do printf '%s=%s ' "${szs[i]}" "${rtk[i]}"; done)/ writers $(for i in "${!szs[@]}"; do printf '%s=%s ' "${szs[i]}" "${wtk[i]}"; done)threads"
+  # prepare: every class on its own, with the reader threads of that class (async PUTs: PREP_IODEPTH in flight)
+  local pfx kind sig tot
+  for i in "${!szs[@]}"; do
+    pfx="$prefix/r/c${szs[i]}/"; kind="$prefix-c${szs[i]}"; sig="$B,obj=${szs[i]},n=${nk[i]},t=${rtk[i]},pods=$PODS"
+    tot=$(( nk[i] * rtk[i] * PODS ))
+    if S3_VERIFY_BUCKET=$B s3_need_prepare_ranks "$kind" "$sig" "$pfx" "${nk[i]}" "$((PODS * rtk[i]))"; then
+      log "preparing size class ${szs[i]}: $tot objects ($(hr $(( tot * szb[i] ))))"
+      PROG_OBJ=$tot
+      eb "prepare-c${szs[i]}" 0 ELBENCHO_HOSTS -w -t "${rtk[i]}" --iodepth "$PREP_IODEPTH" -n 1 -N "${nk[i]}" -s "${szs[i]}" -b "${szs[i]}" \
+         --s3objprefix "$pfx" "$B" || return 1
+      ds_set "$kind" "$sig,ranks=$((PODS * rtk[i]))"
+    fi
+  done
+  # the measured runs: readers of class i on instance i, writers of class i on instance K + i
+  local runs=()
+  for i in "${!szs[@]}"; do
+    runs+=("mix-read-${szs[i]}" "$(eb_cmd "mix-read-${szs[i]}" 1 "$(mix_hosts_var "$i")" -r --s3randobj --s3fastget -t "${rtk[i]}" \
+      -n 1 -N "${nk[i]}" -s "${szs[i]}" -b "${szs[i]}" --s3objprefix "$prefix/r/c${szs[i]}/" \
+      --randamount "$(( nk[i] * rtk[i] * PODS * szb[i] * 1000 ))" "${TIMED[@]}" --start '$S' "$B")")
+  done
+  for i in "${!szs[@]}"; do
+    runs+=("mix-write-${szs[i]}" "$(eb_cmd "mix-write-${szs[i]}" 1 "$(mix_hosts_var $((nc + i)))" -w -t "${wtk[i]}" \
+      -n 1 -N "${nwk[i]}" -s "${szs[i]}" -b "${szs[i]}" --s3objprefix "$prefix/w/c${szs[i]}/" "${TIMED[@]}" --start '$S' "$B")")
+  done
+  local rc=0
+  eb_multi "${runs[@]}" || rc=$?
+  if [ "$MIX_CLEANUP" = 1 ]; then
+    log "removing the objects the writers created (not measured): $B/$prefix/w/ on all $PODS pod(s) in parallel (MIX_CLEANUP=0 to keep them)"
+    local subs=()
+    for i in "${!szs[@]}"; do mapfile -t -O "${#subs[@]}" subs < <(s3_rank_prefixes "$prefix/w/c${szs[i]}/" "$((PODS * wtk[i]))"); done
+    s3_rank_delete mix-cleanup "$prefix/w/" "$B" 1 "${subs[@]}" \
+      || warn "cleanup failed: objects under $B/$prefix/w/ stay (remove them with your S3 tools)"
+  else
+    log "MIX_CLEANUP=0: the objects the writers created stay under $B/$prefix/w/"
   fi
   return $rc
 }
@@ -437,12 +524,19 @@ matrix_rows() {
 
 post_summary() {
   [ "$TEST" = pgd ] && { matrix_rows; return 0; }
-  [ -f "$RUN_DIR/mix-read.csv" ] && [ -f "$RUN_DIR/mix-write.csv" ] || return 0
+  ls "$RUN_DIR"/mix-read*.csv >/dev/null 2>&1 && ls "$RUN_DIR"/mix-write*.csv >/dev/null 2>&1 || return 0
   awk -F, 'FNR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $0~/^[0-9]/{o=$(h["IOPS [first]"]); m=$(h["MiB/s [first]"]); if(FILENAME~/read/){r+=o;rm+=m}else{w+=o;wm+=m}}
     END{t=r+w; sh=(t?100*r/t:0); printf "COMBINED  ops/s read=%d write=%d total=%d  (read share %.1f%%)  MiB/s read=%d write=%d total=%d\n", r,w,t,sh,rm,wm,rm+wm
       # READ_PCT splits the THREADS (readers / writers), not the requests: faster GETs give more than READ_PCT % reads
       if (t && want>0 && want<100 && (sh-want > 5 || want-sh > 5)) printf "NOTE      the request mix is %.0f/%.0f, not the %d/%d thread split: reads and writes have different latencies. For a %d%% request mix set READ_PCT=%d (estimate)\n", sh, 100-sh, want, 100-want, want, (sh>0 && sh<100 && want>0 && want<100) ? int(0.5 + 100/(1 + ((100-want)/want)^2 * sh/(100-sh))) : want}' \
-    want="$READ_PCT" "$RUN_DIR/mix-read.csv" "$RUN_DIR/mix-write.csv"
+    want="$READ_PCT" "$RUN_DIR"/mix-read*.csv "$RUN_DIR"/mix-write*.csv
+  # split mode: which share of the requests each object size got (the threads are split by the BS_MIX weights)
+  if [ "$MIX_SPLIT" = 1 ]; then
+    awk -F, 'FNR==1{for(i=1;i<=NF;i++)h[$i]=i;next} $0~/^[0-9]/{f=FILENAME; sub(/.*\/mix-(read|write)-/,"",f); sub(/\.csv$/,"",f)
+        o=$(h["IOPS [first]"]); n[f]+=o; t+=o; if(!(f in seen)){seen[f]=1; ord[++k]=f}}
+      END{printf "SIZES     share of the requests:"; for(i=1;i<=k;i++) printf " %s=%.1f%%", ord[i], (t?100*n[ord[i]]/t:0); printf "  (BS_MIX=%s)\n", mix}' \
+      mix="$BS_MIX" $(ls "$RUN_DIR"/mix-read-*.csv "$RUN_DIR"/mix-write-*.csv 2>/dev/null)
+  fi
 }
 
 # s3_prefix_delete <step-name> <prefix> <bucket path> <buckets>: remove everything under <bucket>/<prefix> (not
@@ -467,6 +561,61 @@ s3_prefix_delete() {
     0) log "$step: nothing left under <bucket>/$p" ;;
     '?') warn "$step: could not list <bucket>/$p to check the delete" ;;
     *) warn "$step: $left object(s) still under <bucket>/$p after the delete"; return 1 ;;
+  esac
+  return 0
+}
+
+# s3_rank_delete <step> <prefix> <bucket path> <buckets> <sub-prefix>...: like s3_prefix_delete, for objects that
+# elbencho names by thread rank (<prefix>r<rank>/... - pass the r<rank>/ sub-prefixes, see s3_rank_prefixes): the
+# sub-prefixes are dealt round-robin to every service instance of every pod, and each of them lists and deletes
+# (DeleteObjects, 1000 keys per request) its own, all at the same time - more pods, faster delete. Ends with the
+# same "nothing left" listing of <prefix>.
+s3_rank_prefixes() { local r; for ((r = 0; r < $2; r++)); do printf '%sr%d/\n' "$1" "$r"; done; }   # <prefix> <ranks>
+s3_rank_delete() {
+  local step=$1 p=$2 bp=$3 nb=$4 left list; shift 4
+  list=$(printf '%q ' "$@")
+  if [ "${PLAN:-0}" = 1 ]; then
+    plan_add_untimed prep "$step"
+    plan_record_step "$step" unmeasured 0 0 "untimed" "$# thread prefixes under $p, dealt to all $((PODS * INSTANCES)) service instances in parallel, each: elbencho \$ELBENCHO_S3 --hosts <instance> -t $nb --s3multidel 1000 --s3objprefix $p""r<rank>/ $bp" prep
+    return 0
+  fi
+  CUR_PHASE=$step; CUR_HINT="deleting the objects under <bucket>/$p on all service instances"
+  # remote side: one background worker per service instance; progress every 5 s; a failed prefix fails the step
+  ctl_run "$(cat <<SH
+L=($list); BP=$(printf '%q' "$bp"); NB=$nb; R=\${#L[@]}; T=\$(mktemp -d)
+mapfile -t H < <(for v in \$(compgen -v ELBENCHO_HOSTS | sort -V); do printf '%s\n' "\${!v//,/\$'\n'}"; done | grep .)
+W=\${#H[@]}; [ \$W -gt \$R ] && W=\$R
+echo "$step: \$R thread prefixes under <bucket>/$p, \$W parallel workers (\${#H[@]} service instances)"
+pids=()
+for ((w = 0; w < W; w++)); do
+  ( for ((r = w; r < R; r += W)); do
+      elbencho $S3_AUTH --hosts "\${H[w]}" --nolive -t \$NB --s3multidel 1000 --s3objprefix "\${L[r]}" \$BP > \$T/w\$w.log 2>&1 \
+        || { echo "$step: deleting \${L[r]} via \${H[w]} failed:"; tail -5 \$T/w\$w.log; exit 1; }
+      : > \$T/done.\$r
+    done ) &
+  pids+=(\$!)
+done
+t0=\$(date +%s); last=\$t0
+while :; do
+  alive=0; for pid in "\${pids[@]}"; do kill -0 \$pid 2>/dev/null && alive=1; done
+  [ \$alive = 1 ] || break
+  now=\$(date +%s)
+  if [ \$((now - last)) -ge 5 ]; then echo "$step: \$(ls \$T | grep -c '^done\.') of \$R thread prefixes deleted (\$((now - t0))s)"; last=\$now; fi
+  sleep 1
+done
+fail=0; for pid in "\${pids[@]}"; do wait \$pid || fail=1; done
+echo "$step: \$(ls \$T | grep -c '^done\.') of \$R thread prefixes deleted in \$((\$(date +%s) - t0))s"
+rm -rf \$T
+exit \$fail
+SH
+)" 2>&1 | tee -a "$RUN_DIR/console.log" || return 1
+  left=$(ctl "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" --nolive -t $nb --s3listobj 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$bp") 2>&1 && echo LIST-OK" </dev/null \
+         | tr -d '\r' | awk '/Objects total/ { n = $NF } /^LIST-OK$/ { ok = 1 } END { print ok ? n + 0 : "?" }')
+  case "$left" in
+    0) log "$step: nothing left under <bucket>/$p" ;;
+    '?') warn "$step: could not list <bucket>/$p to check the delete" ;;
+    *) warn "$step: $left object(s) still under <bucket>/$p after the delete - one more pass over the whole prefix"
+       s3_prefix_delete "$step" "$p" "$bp" "$nb" || return 1 ;;
   esac
   return 0
 }
@@ -498,10 +647,12 @@ s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
       return $rc ;;
   esac
   # Remove every object under the prefix, whatever each thread managed to write: list + DeleteObjects (batches of
-  # 1000) from one daemon, one thread per bucket. S3 without DeleteObjects: key by key over all -N keys of every thread.
+  # 1000) per thread prefix r<rank>/, spread over every service instance of every pod. S3 without DeleteObjects:
+  # key by key over all -N keys of every thread.
   [ "$LAYOUT" = single ] && nb=1
-  log "removing the objects of the fresh run (not measured): list + delete everything under <bucket>/$p (FRESH_CLEANUP=0 to skip)"
-  if ! s3_prefix_delete fresh-cleanup "$p" "$BUCKETS_PATH" "$nb"; then
+  log "removing the objects of the fresh run (not measured): list + delete under <bucket>/$p on all $PODS pod(s) in parallel (FRESH_CLEANUP=0 to skip)"
+  local subs; mapfile -t subs < <(s3_rank_prefixes "$p" "$((PODS * THREADS))")
+  if ! s3_rank_delete fresh-cleanup "$p" "$BUCKETS_PATH" "$nb" "${subs[@]}"; then
     warn "multi-object delete failed - deleting key by key"
     eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
       || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"

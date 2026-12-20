@@ -62,7 +62,10 @@ CACHE_FACTOR|2|dataset|Dataset should be at least CACHE_FACTOR x STORAGE_CACHE
 CACHE_CHECK|warn|dataset|Action when dataset < CACHE_FACTOR x STORAGE_CACHE: warn, fail or off
 BLOCKVARPCT|- (100)|dataset|% of each written block filled with random data (100=incompressible, 50=~2:1, 0=dedup)
 WRITE_MODE|overwrite|dataset|Write tests (03 file, 01/03/09 S3): overwrite existing dataset or fresh new files/keys
-FRESH_CLEANUP|1|dataset|S3 WRITE_MODE=fresh cleanup: 1/multidel (DeleteObjects), parallel (all pods), or 0/none/off (skip, delete via storage UI/Trash)
+FRESH_CLEANUP|1|dataset|S3 WRITE_MODE=fresh cleanup: 1/multidel (list + DeleteObjects per thread prefix, spread over all service instances of all pods), parallel (key by key with -F on all pods, for S3 without DeleteObjects), or 0/none/off (skip, delete via storage UI/Trash)
+MIX_MODE|auto|dataset|S3 mixes 05-07: tree = one reader and one writer run over an object list (exact size mix per request; the list costs ~100 B RAM per object in every daemon and ~5 s per million objects per run), split = one reader and one writer run per size of BS_MIX (threads split by the weights, no list: for large datasets), auto = tree up to MIX_TREE_MAX objects, split above
+MIX_TREE_MAX|2000000|dataset|S3 mixes: the largest object count MIX_MODE=auto runs as tree
+PREP_IODEPTH|16|dataset|S3 split mixes: PUTs in flight per prepare thread (async prepare)
 MIX_CLEANUP|1|dataset|S3 mixes 05-07: 1 = remove the objects the writers created (<bucket>/mix-NN/w/) after the run, 0 = keep them
 
 # measurement quality

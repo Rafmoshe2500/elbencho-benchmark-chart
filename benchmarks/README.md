@@ -622,6 +622,7 @@ These work well as they are; change them only for the reason in the last column.
 | `DETACH` / `POLL` / `RECONNECT_TIMEOUT` | 1 / 5 / 3600 | run detached in the controller pod; poll interval (s); give up after (s) offline | 0 = the run stops when kubectl loses the connection |
 | `HEARTBEAT` | 30 | after this many seconds without new output a status line says which phase is still running and why it is quiet (connect, treefile upload to every daemon, waiting for the common start) | 0 = off |
 | `START_DELAY` | auto | seconds until the common start of two runs at once (S3 05-07, test 14 with `CKPT_MODE=async`); auto = 2 × the setup time from a dry run + 10 s | Only if the dry run itself is a problem; see "How the 70/30 mixes work" |
+| `MIX_MODE` | auto | S3 mixes 05-07: `tree` = one object list (exact size mix per request, ~100 B RAM per object in every daemon), `split` = one run per object size (for large datasets), `auto` = `tree` up to `MIX_TREE_MAX` (2,000,000) objects | See "How the 70/30 mixes work" |
 | `WAIT_TIMEOUT` | 10m | how long to wait for the pods | Longer for slow image pulls or volume provisioning |
 | `RESULTS_DIR` | benchmarks/results | where results are written | |
 | `CONTINUE` | 0 (test 18: 1) | run-suite.sh and the S3 matrix (18): continue after a failed test / cell | 1 for unattended suites |
@@ -1325,7 +1326,14 @@ test). Now it is chosen:
 | S3 01 03 09 | writes the dataset first, then PUTs replace those objects in a loop | every PUT goes to a new key under `fresh/<run>/`, once, at most `DURATION` s; the keys are deleted afterwards (not measured) |
 
 A `fresh` run that finishes the whole dataset before `DURATION` says so: raise `DATASET_SIZE` for a longer
-measurement. The read tests prepare their dataset again after an nfs / xfs `fresh` run.
+measurement.
+
+**S3 cleanup of a `fresh` run.** Every thread writes under its own prefix `fresh/<run>/r<rank>/`. These prefixes are
+dealt round-robin to every service instance of every pod (2 per pod), and each instance lists and deletes
+(DeleteObjects, 1000 keys per request) its prefixes, all at the same time: more pods delete faster. A line every
+5 s shows `fresh-cleanup: N of M thread prefixes deleted`; at the end a listing checks that nothing is left (if
+something is, one more pass over the whole prefix). `FRESH_CLEANUP=0` skips the delete; `FRESH_CLEANUP=parallel`
+deletes key by key (`-F`) on all pods, for S3 without DeleteObjects. The read tests prepare their dataset again after an nfs / xfs `fresh` run.
 
 ## How the 70/30 mixes work
 
@@ -1347,6 +1355,24 @@ The test names keep "70" (they name the default); the ratio of the run is in `pa
   The chart runs two elbencho services per pod for this (ports 1611 and 1612). The summary prints the
   **combined** result and the real read share that was achieved. elbencho's custom tree mode supports only one
   bucket, so the mixes use the bucket `<BUCKET_PREFIX>-mix`.
+
+  **Large datasets: `MIX_MODE`.** Mixed object sizes in one elbencho run need an object list (treefile) with one
+  line per object, and every elbencho run loads it into every daemon: ~100 bytes of RAM per object and ~5 s per
+  million objects, each time. At `DATASET_SIZE=500g` test 06 (1k/2k/4k) has ~225 million objects: ~21 GiB of RAM
+  per daemon instance and ~19 min of loading per run - it never starts. So there are two modes:
+
+  | `MIX_MODE` | how | when |
+  |---|---|---|
+  | `tree` | one reader and one writer run over the object list: every request picks its size from `BS_MIX` | small datasets |
+  | `split` | one reader and one writer run **per object size** (`-n 1 -N <n> -s <size>`, no list: setup and memory do not grow with the dataset), all started in the same second, on 2 × <sizes> service instances per pod (6 for 1k/2k/4k). The threads are split by the weights of `BS_MIX` | large datasets |
+  | `auto` (default) | `tree` up to `MIX_TREE_MAX` (2,000,000) objects, `split` above | |
+
+  In `split` mode every size has its own dataset `mix-NN/r/c<size>/`, prepared with async PUTs
+  (`--iodepth PREP_IODEPTH`, default 16) and `[x% of N objects, ~ETA]` progress. The summary adds the share of
+  the requests each size got (it follows the threads, but a faster size makes more requests):
+  ```
+  SIZES     share of the requests: 1k=33.4% 2k=33.5% 4k=33.1%  (BS_MIX=1k:1,2k:1,4k:1)
+  ```
 
   **The request mix is not the thread split.** `READ_PCT` splits the threads; how many requests each side makes
   depends on its latency. GETs are usually faster than PUTs, so 70 % reader threads give more than 70 % GETs.
@@ -1376,6 +1402,7 @@ The test names keep "70" (they name the default); the ratio of the run is in `pa
 
   **Cleanup.** The writers create new objects under `<BUCKET_PREFIX>-mix/mix-NN/w/`. They are removed after the
   run (list + DeleteObjects, not measured, with a check that nothing is left), so that every run writes new keys.
+  In `split` mode the delete runs per writer thread prefix on all pods at the same time (as for `WRITE_MODE=fresh`).
   `MIX_CLEANUP=0` keeps them. The read dataset (`mix-NN/r/`) stays for the next run.
 
 ## Async IO blocked (`io_getevents failed ... Operation not permitted`)

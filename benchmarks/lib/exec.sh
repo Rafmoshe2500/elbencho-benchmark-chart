@@ -235,145 +235,169 @@ eb() {
   return $rc
 }
 
-# Two elbencho runs that start in the same second, each on its own service instance of every daemon
-# (S3 mixes: readers + writers; test 14: epoch reads + async checkpoint). Commands: eb_cmd ... --start '$S'.
+# Several elbencho runs that start in the same second, each on its own service instance of every daemon
+# (S3 mixes: readers + writers, or one reader and one writer run per object size; test 14: epoch reads + async
+# checkpoint). Commands: eb_cmd ... --start '$S'.
 # elbencho checks --start only AFTER its setup: connecting to every daemon and, with --treefile, uploading the
 # treefile to every daemon, which parses it. With millions of objects in the treefile this takes longer than
-# any fixed lead time -> "Defined start time has already passed. Aborting." So a dry run of both commands (the
+# any fixed lead time -> "Defined start time has already passed. Aborting." So a dry run of all commands (the
 # same setup, no I/O) times the setup first, and the common start is 2 x that + 10 s ahead (START_DELAY=<s>
-# skips the dry run). When one run fails (or misses the start), its partner is stopped: it must not run alone.
-# A missed start is retried with a longer lead time.
-PAIR_SH='la=$D/.$NA.log lb=$D/.$NB.log oa=0 ob=0 LIVEP=0 lc=0
-late() { grep -qs "start time has already passed" "$la" "$lb"; }
-# live progress of both runs (LIVEP=1): the new complete lines of each log, prefixed with the phase name
+# skips the dry run). When one run fails (or misses the start), the others are stopped: one part of a mix must
+# not run alone. A missed start is retried with a longer lead time.
+# Remote side: NAMES=(phase names) and functions run0 .. runN-1 are defined before this.
+MULTI_SH='LG=(); OF=(); for _n in "${NAMES[@]}"; do LG+=("$D/.$_n.log"); OF+=(0); done; LIVEP=0 lc=0
+late() { grep -qs "start time has already passed" "${LG[@]}"; }
+# live progress (LIVEP=1): the new complete lines of every log, prefixed with the phase name
 prog() {
   [ "$LIVEP" = 1 ] || return 0
-  local n
-  n=$(wc -l < "$la" 2>/dev/null || echo 0)
-  if [ "$n" -gt "$oa" ]; then sed -n "$((oa + 1)),${n}p" "$la" | sed "s/^/[$NA] /"; oa=$n; fi
-  n=$(wc -l < "$lb" 2>/dev/null || echo 0)
-  if [ "$n" -gt "$ob" ]; then sed -n "$((ob + 1)),${n}p" "$lb" | sed "s/^/[$NB] /"; ob=$n; fi
+  local i n
+  for i in "${!NAMES[@]}"; do
+    n=$(wc -l < "${LG[$i]}" 2>/dev/null || echo 0)
+    if [ "$n" -gt "${OF[$i]}" ]; then sed -n "$((OF[$i] + 1)),${n}p" "${LG[$i]}" | sed "s/^/[${NAMES[$i]}] /"; OF[$i]=$n; fi
+  done
   return 0
 }
 # countdown to the common start every 10 s (elbencho itself is silent until then)
 cdown() {
   [ "$LIVEP" = 1 ] && [ "$S" -gt 0 ] || return 0
   local n; n=$(date +%s)
-  if [ "$n" -lt "$S" ] && [ $((n - lc)) -ge 10 ]; then echo "common start in $((S - n))s (elbencho is setting up both runs)"; lc=$n; fi
+  if [ "$n" -lt "$S" ] && [ $((n - lc)) -ge 10 ]; then echo "common start in $((S - n))s (elbencho is setting up the ${#NAMES[@]} runs)"; lc=$n; fi
   return 0
 }
-both() {   # both <start time, 0 = none> [extra elbencho args]
+nalive() { local p c=0; for p in "${PIDS[@]}"; do kill -0 "$p" 2>/dev/null && c=$((c + 1)); done; echo $c; }
+allrun() {   # allrun <start time, 0 = none> [extra elbencho args]
   S=$1; shift
-  : > "$la"; : > "$lb"; oa=0; ob=0; lc=$(date +%s)
-  ra "$@" > "$la" 2>&1 & pa=$!
-  rb "$@" > "$lb" 2>&1 & pb=$!
-  while kill -0 $pa 2>/dev/null && kill -0 $pb 2>/dev/null; do sleep 1; prog; cdown; done
-  if kill -0 $pa 2>/dev/null; then p1=$pb p2=$pa; else p1=$pa p2=$pb; fi   # p1 ended first
-  st=0; wait $p1 || { st=1; kill -INT $p2 2>/dev/null; }   # elbencho then interrupts its services
-  while kill -0 $p2 2>/dev/null; do sleep 1; prog; done
-  wait $p2 || st=1
+  local i st=0 RC=()
+  PIDS=(); lc=$(date +%s)
+  for i in "${!NAMES[@]}"; do : > "${LG[$i]}"; OF[$i]=0; "run$i" "$@" > "${LG[$i]}" 2>&1 & PIDS+=($!); done
+  while [ "$(nalive)" = "${#PIDS[@]}" ]; do sleep 1; prog; cdown; done
+  # the first one(s) ended: a failed one stops all others (elbencho then interrupts its services)
+  for i in "${!PIDS[@]}"; do
+    if ! kill -0 "${PIDS[$i]}" 2>/dev/null; then wait "${PIDS[$i]}"; RC[$i]=$?; [ "${RC[$i]}" = 0 ] || st=1; fi
+  done
+  if [ $st = 1 ]; then for i in "${!PIDS[@]}"; do [ -n "${RC[$i]:-}" ] || kill -INT "${PIDS[$i]}" 2>/dev/null; done; fi
+  while [ "$(nalive)" != 0 ]; do sleep 1; prog; done
+  for i in "${!PIDS[@]}"; do
+    if [ -z "${RC[$i]:-}" ]; then wait "${PIDS[$i]}"; RC[$i]=$?; [ "${RC[$i]}" = 0 ] || st=1; fi
+  done
   return $st
 }
-# the rest of both logs (the result tables): all of it without live progress, else only the lines not shown yet
+# the rest of all logs (the result tables): all of it without live progress, else only the lines not shown yet
 rest() {
+  local i
   if [ "$LIVEP" = 1 ]; then
     prog
-    sed -n "$((oa + 1)),\$p" "$la" | sed "s/^/[$NA] /"; sed -n "$((ob + 1)),\$p" "$lb" | sed "s/^/[$NB] /"
+    for i in "${!NAMES[@]}"; do sed -n "$((OF[$i] + 1)),\$p" "${LG[$i]}" | sed "s/^/[${NAMES[$i]}] /"; done
   else
-    cat "$la" "$lb"
+    cat "${LG[@]}"
   fi
 }'
-PAIR_DRY='t0=$(date +%s); both 0 --dryrun; st=$?; [ $st = 0 ] || cat "$la" "$lb"
-echo "setup-seconds $(( $(date +%s) - t0 ))"; rm -f "$la" "$lb"; exit $st'
-PAIR_RUN='LIVEP=$LIVEP_ON; echo "both runs start together in ${DELAY}s (live lines: [$NA] / [$NB])"; both $(( $(date +%s) + DELAY )); st=$?; rest; late && st=75; rm -f "$la" "$lb"; exit $st'
-eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd phase names)
-  local na=$1 a=$2 nb=$3 b=$4 delay=$START_DELAY pre out setup what=connect try rc=0
-  a=${a//\\\$S/\$S}; b=${b//\\\$S/\$S}   # let the remote shell expand the common start time
+MULTI_DRY='t0=$(date +%s); allrun 0 --dryrun; st=$?; [ $st = 0 ] || cat "${LG[@]}"
+echo "setup-seconds $(( $(date +%s) - t0 ))"; rm -f "${LG[@]}"; exit $st'
+MULTI_RUN='LIVEP=$LIVEP_ON; echo "${#NAMES[@]} runs start together in ${DELAY}s (live lines: $(printf "[%s] " "${NAMES[@]}"))"; allrun $(( $(date +%s) + DELAY )); st=$?; rest; late && st=75; rm -f "${LG[@]}"; exit $st'
+# multi_pre <name suffix> <name> <cmd> ...: the remote definitions (NAMES, run0..runN-1) + MULTI_SH
+multi_pre() {
+  local sfx=$1 i=0 names="" fns=""; shift
+  while [ $# -gt 0 ]; do
+    names="$names $(printf '%q' "$1$sfx")"
+    fns="$fns"$'\n'"run$i() { exec $2 \"\$@\"; }"
+    i=$((i + 1)); shift 2
+  done
+  printf 'D=%q\nNAMES=(%s)%s\n%s' "$REMOTE_DIR" "$names" "$fns" "$MULTI_SH"
+}
+eb_pair() { eb_multi "$@"; }   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>
+eb_multi() {   # eb_multi <name-1> <cmd-1> <name-2> <cmd-2> ...   (names: the eb_cmd phase names)
+  local delay=$START_DELAY pre out setup what=connect try rc=0 i n all="" names=() cmds=() wr=0 rd=0 tf=0 x
+  while [ $# -gt 0 ]; do names+=("$1"); cmds+=("${2//\\\$S/\$S}"); shift 2; done   # the remote shell expands $S
+  n=${#names[@]}
+  for i in "${!cmds[@]}"; do
+    all="$all ${cmds[$i]} "
+    [[ " ${cmds[$i]} " == *" -w "* || " ${cmds[$i]} " == *" --write "* ]] && wr=1
+    [[ " ${cmds[$i]} " == *" -r "* || " ${cmds[$i]} " == *" --read "* || " ${cmds[$i]} " == *" --rwmixpct "* ]] && rd=1
+  done
+  [[ $all == *--treefile* ]] && tf=1
+  local label="${names[0]}"; for x in "${names[@]:1}"; do label="$label + $x"; done
+  local last=${names[$((n - 1))]} wnames=()
+  for x in "${names[@]}"; do wnames+=("$x-warmup"); done
   if [ "${PLAN:-0}" = 1 ]; then
-    local sa sb
-    sa=$(eb_show "$a"); sb=$(eb_show "$b")
-    if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [[ " $a $b " == *" -r "* || " $a $b " == *" --read "* || " $a $b " == *" --rwmixpct "* ]]; then
-      local cmin=$COOLDOWN clab="${COOLDOWN}s" cbkt=meas cnote="wait ${COOLDOWN}s after '${LAST_PHASE_NAME:-write}' before '$na'"
+    local shown=() tl loop dmin=0 dmax=0 dlabel lmin="" lmax=0 untimed=0
+    for i in "${!cmds[@]}"; do shown+=("$(eb_show "${cmds[$i]}")"); done
+    if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [ "$rd" = 1 ]; then
+      local cmin=$COOLDOWN clab="${COOLDOWN}s" cbkt=meas cnote="wait ${COOLDOWN}s after '${LAST_PHASE_NAME:-write}' before '${names[0]}'"
       if [ "${LAST_PHASE_NAME:-}" = prepare ] || [[ ${LAST_PHASE_NAME:-} == precond* ]]; then cbkt=prep; fi
-      if [ -n "$COOLDOWN_CMD" ]; then cmin=0; clab="up to ${COOLDOWN}s"; cnote="poll COOLDOWN_CMD after '${LAST_PHASE_NAME:-write}' before '$na' (timeout ${COOLDOWN}s)"; fi
+      if [ -n "$COOLDOWN_CMD" ]; then cmin=0; clab="up to ${COOLDOWN}s"; cnote="poll COOLDOWN_CMD after '${LAST_PHASE_NAME:-write}' before '${names[0]}' (timeout ${COOLDOWN}s)"; fi
       plan_record_step cooldown cooldown "$cmin" "$COOLDOWN" "$clab" "$cnote" "$cbkt"
       LAST_PHASE_WROTE=0
     fi
-    if [ "$WARMUP" -gt 0 ] && [[ $a == *" --timelimit "* ]]; then
-      local wa wb
-      wa=$(printf '%s' "$sa" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/")
-      wb=$(printf '%s' "$sb" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/")
-      plan_record_pair "$na-warmup" "$wa" "$nb-warmup" "$wb" warmup "$WARMUP" "$WARMUP" "${WARMUP}s" meas
+    if [ "$WARMUP" -gt 0 ] && [[ ${cmds[0]} == *" --timelimit "* ]]; then
+      local wl=()
+      for i in "${!cmds[@]}"; do wl+=("${wnames[$i]}" "$(printf '%s' "${shown[$i]}" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/")"); done
+      plan_record_multi warmup "$WARMUP" "$WARMUP" "${WARMUP}s" meas "${wl[@]}"
     fi
-    local tla loopa tlb loopb dmin=0 dmax=0 dlabel
-    IFS='|' read -r tla loopa <<< "$(plan_parse_timing "$a")"
-    IFS='|' read -r tlb loopb <<< "$(plan_parse_timing "$b")"
-    if [ -n "$tla" ] && [ "$loopa" = 1 ]; then
-      dmin=$tla; dmax=$tla
-      if [ -n "$tlb" ] && [ "$tlb" -gt "$dmax" ]; then dmax=$tlb; if [ "$loopb" = 1 ]; then dmin=$tlb; fi; fi
-      dlabel=$([ "$dmin" = "$dmax" ] && echo "${dmin}s" || echo "${dmin}s..${dmax}s")
-    elif [ -n "$tla" ]; then
-      dmin=0; dmax=$tla; dlabel="up to ${tla}s"
-    else
-      dlabel="untimed"
-      plan_add_untimed meas "$na+$nb"
-    fi
-    plan_record_pair "$na" "$sa" "$nb" "$sb" measured "$dmin" "$dmax" "$dlabel" meas
-    if [[ " $a $b " == *" -w "* || " $a $b " == *" --write "* ]]; then
-      LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$nb
-    fi
+    # duration: the longest run; a run with --infloop lasts its whole --timelimit
+    for i in "${!cmds[@]}"; do
+      IFS='|' read -r tl loop <<< "$(plan_parse_timing "${cmds[$i]}")"
+      if [ -z "$tl" ]; then untimed=1; continue; fi
+      [ "$tl" -gt "$lmax" ] && lmax=$tl
+      if [ "$loop" = 1 ] && { [ -z "$lmin" ] || [ "$tl" -gt "$lmin" ]; }; then lmin=$tl; fi
+    done
+    if [ "$untimed" = 1 ]; then dlabel="untimed"; plan_add_untimed meas "$label"
+    else dmin=${lmin:-0}; dmax=$lmax; dlabel=$([ "$dmin" = "$dmax" ] && echo "${dmin}s" || echo "${dmin}s..${dmax}s"); fi
+    local ml=()
+    for i in "${!cmds[@]}"; do ml+=("${names[$i]}" "${shown[$i]}"); done
+    plan_record_multi measured "$dmin" "$dmax" "$dlabel" meas "${ml[@]}"
+    if [ "$wr" = 1 ]; then LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$last; fi
     return 0
   fi
-  if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [[ " $a $b " == *" -r "* || " $a $b " == *" --read "* || " $a $b " == *" --rwmixpct "* ]]; then
-    run_cooldown "$na"
+  if [ "$LAST_PHASE_WROTE" = 1 ] && [ "$COOLDOWN" -gt 0 ] && [ "$rd" = 1 ]; then
+    run_cooldown "${names[0]}"
     LAST_PHASE_WROTE=0
   fi
-  local sa sb
-  sa=$(eb_show "$a"); sb=$(eb_show "$b")
-  log "phase '$na': $sa"
-  eb_record "$na" "$sa"
-  log "phase '$nb': $sb"
-  eb_record "$nb" "$sb"
-  pre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' \
-        "$REMOTE_DIR" "$na" "$nb" "$a" "$b" "$PAIR_SH")
-  CUR_PHASE="$na + $nb"; CUR_HINT=$(quiet_hint "$a")
+  local pl=() wl=() sh
+  for i in "${!cmds[@]}"; do
+    sh=$(eb_show "${cmds[$i]}")
+    log "phase '${names[$i]}': $sh"
+    eb_record "${names[$i]}" "$sh"
+    pl+=("${names[$i]}" "${cmds[$i]}")
+    wl+=("${names[$i]}" "$(printf '%s' "${cmds[$i]}" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/${names[$i]}\.#$REMOTE_DIR/${names[$i]}-warmup.#g; s# --livecsv [^ ]+##")")
+  done
+  pre=$(multi_pre "" "${pl[@]}")
+  CUR_PHASE=$label; CUR_HINT=$(quiet_hint "$all")
   if [ "$delay" = auto ]; then
-    log "timing the setup of both runs with a dry run (no I/O)$([[ $a$b == *--treefile* ]] && echo ': connect + object list upload to every daemon')"
-    CUR_PHASE="dry run of $na + $nb"
-    out=$(ctl_run "$pre"$'\n'"$PAIR_DRY") || { printf '%s\n' "$out" | tee -a "$RUN_DIR/console.log"; warn "dry run of '$na' + '$nb' failed"; return 1; }
+    log "timing the setup of the $n runs with a dry run (no I/O)$([ "$tf" = 1 ] && echo ': connect + object list upload to every daemon')"
+    CUR_PHASE="dry run of $label"
+    out=$(ctl_run "$pre"$'\n'"$MULTI_DRY") || { printf '%s\n' "$out" | tee -a "$RUN_DIR/console.log"; warn "dry run of '$label' failed"; return 1; }
     setup=$(printf '%s\n' "$out" | awk '/^setup-seconds /{print $2}')
     delay=$(( 2 * ${setup:-5} + 10 ))
-    [[ "$a$b" == *--treefile* ]] && what="connect + treefile upload to every daemon"
-    log "setup of both runs ($what) takes ${setup:-?}s -> common start in ${delay}s"
-    CUR_PHASE="$na + $nb"
+    [ "$tf" = 1 ] && what="connect + treefile upload to every daemon"
+    log "setup of the $n runs ($what) takes ${setup:-?}s -> common start in ${delay}s"
+    CUR_PHASE=$label
   fi
   case "$delay" in ''|*[!0-9]*) die "START_DELAY must be auto or a number of seconds" ;; esac
-  if [ "$WARMUP" -gt 0 ] && [[ $a == *" --timelimit "* ]]; then   # both runs together, WARMUP s, results discarded
-    local wa wb wpre
-    wa=$(printf '%s' "$a" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$na\.#$REMOTE_DIR/$na-warmup.#g; s# --livecsv [^ ]+##")
-    wb=$(printf '%s' "$b" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$nb\.#$REMOTE_DIR/$nb-warmup.#g; s# --livecsv [^ ]+##")
-    wpre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' "$REMOTE_DIR" "$na-warmup" "$nb-warmup" "$wa" "$wb" "$PAIR_SH")
-    log "phases '$na' + '$nb': ${WARMUP}s warmup with the same load (not measured)"
-    CUR_PHASE="$na + $nb warmup"
-    if ctl_run "$wpre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log"; then : > "$RUN_DIR/.warm-$na"; : > "$RUN_DIR/.warm-$nb"
-    else warn "warmup of '$na' + '$nb' failed - measuring anyway"; fi
-    ctl "rm -f $REMOTE_DIR/$na-warmup.* $REMOTE_DIR/$nb-warmup.*" || true
+  if [ "$WARMUP" -gt 0 ] && [[ ${cmds[0]} == *" --timelimit "* ]]; then   # all runs together, WARMUP s, results discarded
+    log "phases '$label': ${WARMUP}s warmup with the same load (not measured)"
+    CUR_PHASE="$label warmup"
+    if ctl_run "$(multi_pre -warmup "${wl[@]}")"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$MULTI_RUN" 2>&1 | tee -a "$RUN_DIR/console.log"; then
+      for x in "${names[@]}"; do : > "$RUN_DIR/.warm-$x"; done
+    else warn "warmup of '$label' failed - measuring anyway"; fi
+    ctl "rm -f $(for x in "${names[@]}"; do printf '%s/%s-warmup.* ' "$REMOTE_DIR" "$x"; done)" || true
   fi
+  local conts="elbencho" k
+  for k in $(seq 2 "$INSTANCES"); do conts="$conts elbencho-$k"; done
   for try in 1 2 3; do
-    rc=0; CUR_PHASE="$na + $nb"
-    cpu_begin elbencho elbencho-2
-    ctl_run "$pre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
+    rc=0; CUR_PHASE=$label
+    # shellcheck disable=SC2086
+    cpu_begin $conts
+    ctl_run "$pre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$MULTI_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
     if [ "$rc" != 75 ]; then
-      CPU_SKIP_S=$delay cpu_end "$na" "$nb"
-      if [ "$rc" = 0 ] && [[ " $a $b " == *" -w "* || " $a $b " == *" --write "* ]]; then
-        LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$nb
-      fi
+      CPU_SKIP_S=$delay cpu_end "${names[@]}"
+      if [ "$rc" = 0 ] && [ "$wr" = 1 ]; then LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$last; fi
       return $rc
     fi
     [ "$try" = 3 ] && break
     delay=$(( 2 * delay + 10 ))
-    warn "a run was not ready at the common start (its setup took longer) - both again with ${delay}s lead time"
-    ctl "rm -f $REMOTE_DIR/$na.csv $REMOTE_DIR/$na.txt $REMOTE_DIR/$na.live $REMOTE_DIR/$nb.csv $REMOTE_DIR/$nb.txt $REMOTE_DIR/$nb.live"
+    warn "a run was not ready at the common start (its setup took longer) - all again with ${delay}s lead time"
+    ctl "rm -f $(for x in "${names[@]}"; do printf '%s/%s.csv %s/%s.txt %s/%s.live ' "$REMOTE_DIR" "$x" "$REMOTE_DIR" "$x" "$REMOTE_DIR" "$x"; done)"
   done
   warn "the runs missed their common start 3 times - set START_DELAY=<seconds> (last lead time: ${delay}s)"
   return $rc

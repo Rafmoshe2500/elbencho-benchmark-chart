@@ -40,7 +40,7 @@ report_checks() {
       n=$(h["net_gbps_node"]); if (n!="" && n+0>=ng+0) { ng=n; np=$(h["net_pct"]) }
       # mixes: the real share of read requests (file / block: --rwmixpct; S3: two runs, mix-read + mix-write)
       if ($(h["read_iops"])!="") { rr+=$(h["read_iops"]); ww+=$(h["iops"]) }
-      else if (ph=="mix-read") rr+=$(h["total_iops"]); else if (ph=="mix-write") ww+=$(h["total_iops"]) }
+      else if (ph ~ /^mix-read(-|$)/) rr+=$(h["total_iops"]); else if (ph ~ /^mix-write(-|$)/) ww+=$(h["total_iops"]) }
     END {
       if (sun) printf "WARN\tsteady state\t%s  (limits: CoV %s%%, drift %s%%)\n", su, scov, sdr
       else if (sok) printf "OK\tsteady state\tthe rate stayed level in every phase\n"

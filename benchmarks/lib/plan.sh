@@ -142,6 +142,21 @@ plan_record_pair() {
   PLAN_LINES+=("$(printf '      - %s: %s' "$nb" "$sb")")
 }
 
+# plan_record_multi <kind> <dmin> <dmax> <dlabel> <prep|meas> <name> <shown cmd> [<name> <shown cmd> ...]
+plan_record_multi() {
+  local kind=$1 dmin=$2 dmax=$3 dlabel=$4 bucket=$5 label=""; shift 5
+  local a=("$@") i
+  for ((i = 0; i < ${#a[@]}; i += 2)); do label="$label${label:+ + }${a[$i]}"; done
+  PLAN_STEP=$((PLAN_STEP + 1))
+  if [ "$bucket" = meas ]; then
+    PLAN_MEAS_MIN=$((PLAN_MEAS_MIN + dmin)); PLAN_MEAS_MAX=$((PLAN_MEAS_MAX + dmax))
+  else
+    PLAN_PREP_MIN=$((PLAN_PREP_MIN + dmin)); PLAN_PREP_MAX=$((PLAN_PREP_MAX + dmax))
+  fi
+  PLAN_LINES+=("$(printf '  %2d. [%s] (%s, parallel, %s)' "$PLAN_STEP" "$label" "$kind" "$dlabel")")
+  for ((i = 0; i < ${#a[@]}; i += 2)); do PLAN_LINES+=("$(printf '      - %s: %s' "${a[$i]}" "${a[$((i + 1))]}")"); done
+}
+
 # Extract --timelimit <N> and whether --infloop is present from an argument list or string.
 # Prints: "<tl_or_empty> <0|1>"
 plan_parse_timing() {

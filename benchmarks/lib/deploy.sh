@@ -113,8 +113,8 @@ render_values() {
       # CPU is the request of the whole pod. The 2nd service instance is idle in most tests and then gets
       # nothing; in tests that load both instances the CPU is split between them.
       local c1=$CPU c2=""
-      if [ "$INSTANCES" = 2 ]; then
-        if [ "$BOTH_ACTIVE" = 1 ] && [ -n "$CPU" ]; then c1="$(( $(to_milli "$CPU") / 2 ))m"; c2=$c1
+      if [ "$INSTANCES" -ge 2 ]; then
+        if [ "$BOTH_ACTIVE" = 1 ] && [ -n "$CPU" ]; then c1="$(( $(to_milli "$CPU") / INSTANCES ))m"; c2=$c1
         elif [ "$CPU_LIMIT" = 1 ] && [ -n "$CPU" ]; then c2=100m; fi   # a Guaranteed pod needs limits on every container
         echo "  extraInstanceResources:"
         if [ -n "$c2" ] || [ "$BOTH_ACTIVE" = 1 ]; then res_yaml "    " "$c2" "$MEMORY"; else echo "    {}"; fi
@@ -190,7 +190,8 @@ restart_daemons_at_once() {
 # a second instance) for "GET /status" from the controller pod, all in parallel, and sorts the failures by
 # cause. A pod is "Ready" when the kubelet on its OWN node reaches the port, so ready-but-unreachable means
 # the network between the controller and that pod blocks it.
-HOST_PROBE='k=0; for h in ${ELBENCHO_HOSTS//,/ } ${ELBENCHO_HOSTS_2//,/ }; do
+HOST_PROBE='k=0 all=""; for v in $(compgen -v ELBENCHO_HOSTS); do all="$all,${!v}"; done   # every service instance
+for h in ${all//,/ }; do
   k=$((k + 1)); [ $((k % 128)) = 0 ] && wait   # at most 128 probes at once (process limit of the pod)
   ( n=${h%:*}; p=${h##*:}
     r=$(timeout 5 bash -c "exec 3<>/dev/tcp/$n/$p && printf \"GET /status HTTP/1.0\r\n\r\n\" >&3 && head -c 12 <&3" 2>&1); rc=$?

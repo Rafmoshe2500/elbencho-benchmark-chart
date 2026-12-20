@@ -21,7 +21,7 @@ run_rows() {
     function ms(v) { return (v=="") ? "-" : sprintf("%.2f", v/1000) }
     NR==1 { for (i=1;i<=NF;i++) h[$i]=i; next }
     $(h[col])==val && $(h["phase"]) !~ /^(prepare|precond|mkbucket)/ {
-      g=$(h["phase"]); mix=(g ~ /^mix-(read|write)$/); if (mix) g="mix"
+      g=$(h["phase"]); mix=(g ~ /^mix-(read|write)(-[0-9A-Za-z.]+)?$/); if (mix) g="mix"
       if (!(g in nr)) { order[++n]=g; nr[g]=0 }
       d=$(h["run_dir"]); if (!((g, d) in ri)) { ri[g, d]=++nr[g]; if (mix) thr[g]=0 }
       k=g SUBSEP ri[g, d]
