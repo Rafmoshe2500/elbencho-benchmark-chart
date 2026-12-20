@@ -65,6 +65,7 @@ init_global_defaults() {
 : "${WRITE_MODE:=overwrite}"   # write tests: 03 (nfs, xfs), 01 03 09 (s3). overwrite = rewrite an existing, prepared dataset
                                # fresh = write data that did not exist before (new files / new object keys, removed afterwards)
 : "${FRESH_CLEANUP:=1}"        # S3 WRITE_MODE=fresh cleanup: 1|multidel (list+DeleteObjects), parallel (all pods -F), 0|none|off (skip)
+: "${MIX_CLEANUP:=1}"          # S3 mixes 05-07: remove the objects the writers created (<bucket>/mix-NN/w/) after the run
 : "${HELM_ARGS:=}"             # extra helm args, e.g. "--set tolerations[0].operator=Exists"
 : "${RESULTS_DIR:=$BENCH_DIR/results}"
 [[ $TEST == 18 || $TEST == pgd ]] && : "${WAIT_TIMEOUT:=30m}"   # the matrix goes up to 1024 pods
@@ -77,6 +78,8 @@ init_global_defaults() {
 : "${DETACH:=1}"               # 1 = benchmarks run detached in the controller pod and survive a lost
                                #     kubectl connection (VPN/SSH drop); output is polled every POLL s
 : "${POLL:=5}"
+: "${HEARTBEAT:=30}"           # a status line after this many seconds without new output (connect, treefile upload,
+                               # waiting for a common start): no phase looks like a hang. 0 = off
 : "${AIO:=auto}"              # async IO (libaio, used when IODEPTH > 1) on nfs/xfs/raw-block:
                                #   auto   = check once in a pod; if the cluster blocks it (seccomp), emulate it
                                #   emulate= never use libaio: THREADS x IODEPTH threads with IODEPTH=1
@@ -204,6 +207,7 @@ validate_params() {
 : "${WARMUP:=30}"
 case "$WRITE_MODE" in overwrite|fresh) ;; *) die "WRITE_MODE must be overwrite or fresh, got '$WRITE_MODE'" ;; esac
 case "$FRESH_CLEANUP" in 1|multidel|0|none|off|parallel) ;; *) die "FRESH_CLEANUP must be 1|multidel, parallel, or 0|none|off, got '$FRESH_CLEANUP'" ;; esac
+case "$MIX_CLEANUP" in 0|1) ;; *) die "MIX_CLEANUP must be 0 or 1, got '$MIX_CLEANUP'" ;; esac
 for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/null || die "$v must be a whole number >= 0, got '${!v}'"; done
 [ "$REPEATS" -ge 1 ] || die "REPEATS must be >= 1"
 [[ $NET_MAX_PCT =~ ^[0-9]+$ ]] && [ "$NET_MAX_PCT" -ge 1 ] && [ "$NET_MAX_PCT" -le 100 ] || die "NET_MAX_PCT must be a whole percent 1..100, got '$NET_MAX_PCT'"
@@ -242,7 +246,7 @@ PARAM_KEYS=(
   DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY
   OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL
   WARMUP COOLDOWN COOLDOWN_CMD_SET REST PRECOND PRECOND_BS PRECOND_ROUND_S PRECOND_MAX_ROUNDS
-  REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT SKEW_MAX_PCT LIVE_INT WRITE_MODE FRESH_CLEANUP
+  REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT SKEW_MAX_PCT LIVE_INT WRITE_MODE FRESH_CLEANUP MIX_CLEANUP
   NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS
 )
 

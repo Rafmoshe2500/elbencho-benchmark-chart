@@ -26,6 +26,7 @@ HELM_ARGS|-|deployment|Extra flags passed to helm upgrade --install
 WAIT_TIMEOUT|10m (test 18: 30m)|deployment|Rollout and Helm timeout for pods to become ready
 DETACH|1|deployment|1 = run detached in controller pod (survives lost kubectl/VPN connections)
 POLL|5|deployment|DETACH=1: polling interval in seconds
+HEARTBEAT|30|deployment|status line after this many seconds without new output (connect, treefile upload, common start); 0 = off
 RECONNECT_TIMEOUT|3600|deployment|DETACH=1: seconds to retry polling after losing cluster connectivity
 AIO|auto|deployment|Async IO (libaio) mode on file/block: auto, emulate or native
 AIO_MAX_THREADS|1024|deployment|AIO=emulate: maximum emulated thread count per pod
@@ -62,6 +63,7 @@ CACHE_CHECK|warn|dataset|Action when dataset < CACHE_FACTOR x STORAGE_CACHE: war
 BLOCKVARPCT|- (100)|dataset|% of each written block filled with random data (100=incompressible, 50=~2:1, 0=dedup)
 WRITE_MODE|overwrite|dataset|Write tests (03 file, 01/03/09 S3): overwrite existing dataset or fresh new files/keys
 FRESH_CLEANUP|1|dataset|S3 WRITE_MODE=fresh cleanup: 1/multidel (DeleteObjects), parallel (all pods), or 0/none/off (skip, delete via storage UI/Trash)
+MIX_CLEANUP|1|dataset|S3 mixes 05-07: 1 = remove the objects the writers created (<bucket>/mix-NN/w/) after the run, 0 = keep them
 
 # measurement quality
 WARMUP|30 (test 18: 0)|measurement quality|Seconds of unmeasured load before each timed measured phase (0 = off)
@@ -178,6 +180,7 @@ CKPT_BS|4m (S3: 16m)|AI|Test 14: checkpoint write block size
 CKPT_EVERY|1|AI|Test 14: write checkpoint every N epochs (0 = never)
 CKPT_MODE|sync|AI|Test 14: sync (blocks training) or async (overlaps with next epoch read)
 RESTORE|1|AI|Test 14: 1 = read the last checkpoint back at the end
+CKPT_CLEANUP|1|AI|Test 14: 1 = remove the checkpoints at the end (not measured), 0 = keep them
 INF_PHASES|load lookup kvcache|AI|Test 15: space-separated inference phases to run
 MODEL_SIZE|16g|AI|Test 15 (load): total model size read by every replica
 MODEL_SHARDS|4|AI|Test 15 (load): number of model shard files/objects

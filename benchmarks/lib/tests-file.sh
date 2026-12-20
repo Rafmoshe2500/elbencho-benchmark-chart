@@ -102,6 +102,7 @@ prepare() {
   if [ "$do_prep" = 1 ]; then
     if [ "$PRECOND" = fill ]; then
       log "preparing dataset: $desc"
+      PROG_MIB=$(( FILES * $(to_bytes "$FILE_SIZE") / 1048576 * $([ "$LAYOUT" = multi ] && echo "$PODS" || echo 1) ))
       eb prepare 0 ELBENCHO_HOSTS -w --trunctosize -t "$PREP_THREADS" -s "$FILE_SIZE" -b 1m --direct $SHARE "$PATHS"
       PRECOND_STATE="fill"
     else

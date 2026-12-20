@@ -620,6 +620,7 @@ These work well as they are; change them only for the reason in the last column.
 | `AIO` / `AIO_MAX_THREADS` | auto / 1024 | async IO check and fallback (nfs, xfs, raw block) | `native` / `emulate` to force a mode; see "Async IO blocked" |
 | `PREP_THREADS` | 8 | threads per daemon that write the dataset | Higher if the first prepare is slow and the storage can take more |
 | `DETACH` / `POLL` / `RECONNECT_TIMEOUT` | 1 / 5 / 3600 | run detached in the controller pod; poll interval (s); give up after (s) offline | 0 = the run stops when kubectl loses the connection |
+| `HEARTBEAT` | 30 | after this many seconds without new output a status line says which phase is still running and why it is quiet (connect, treefile upload to every daemon, waiting for the common start) | 0 = off |
 | `START_DELAY` | auto | seconds until the common start of two runs at once (S3 05-07, test 14 with `CKPT_MODE=async`); auto = 2 × the setup time from a dry run + 10 s | Only if the dry run itself is a problem; see "How the 70/30 mixes work" |
 | `WAIT_TIMEOUT` | 10m | how long to wait for the pods | Longer for slow image pulls or volume provisioning |
 | `RESULTS_DIR` | benchmarks/results | where results are written | |
@@ -1022,6 +1023,7 @@ export (no per-pod sub dirs), or the bucket `<BUCKET_PREFIX>-ai`.
 | `TRAIN_REQUIRED_MIBS` | – | accelerator demand per pod → keep-up % |
 | `CKPT_SIZE`, `CKPT_THREADS`, `CKPT_BS` | 8g, 8, 4m (S3: 16m) | checkpoint shard per pod |
 | `CKPT_EVERY`, `CKPT_MODE`, `RESTORE` | 1, sync, 1 | |
+| `CKPT_CLEANUP` | 1 | the checkpoints (`ckpt/` in the bucket, `/data/ai-ckpt` on NFS) are removed at the end, not measured; 0 = keep them |
 
 ### 15 – Inference
 `INF_PHASES` (default `load lookup kvcache`) selects the phases:
@@ -1363,6 +1365,18 @@ The test names keep "70" (they name the default); the ratio of the run is in `pa
   counted in the daemon CPU. If one run still misses the start, its partner is stopped - one half of a mix must not
   run alone - and both are retried with a longer lead time (up to 3 times). `START_DELAY=<seconds>` sets the lead
   time by hand and skips the dry run.
+
+  **What you see while it sets up.** The object list of test 06 at the default `DATASET_SIZE=16g` has ~7 million
+  entries (~140 MB); every daemon instance needs ~100 bytes of RAM per entry (~700 MB) and ~5 s per million entries
+  to load it, before every elbencho run of the test (prepare, dry run, warmup, measured run). The runner prints
+  this estimate at the start (and warns when `MEMORY` is too small for it), a `... still running (<phase>): Ns so
+  far, no new output for Ns - <why>` line every `HEARTBEAT` (30) s while elbencho is quiet, a `common start in Ns`
+  countdown before the two runs start, and `[x% of N objects, ~Ns left]` behind every live line of the prepare.
+  A smaller `DATASET_SIZE` (or larger objects in `BS_MIX`) shortens all of it.
+
+  **Cleanup.** The writers create new objects under `<BUCKET_PREFIX>-mix/mix-NN/w/`. They are removed after the
+  run (list + DeleteObjects, not measured, with a check that nothing is left), so that every run writes new keys.
+  `MIX_CLEANUP=0` keeps them. The read dataset (`mix-NN/r/`) stays for the next run.
 
 ## Async IO blocked (`io_getevents failed ... Operation not permitted`)
 

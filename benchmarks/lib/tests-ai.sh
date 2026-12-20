@@ -51,6 +51,7 @@ train_test() {
   : "${CKPT_EVERY:=1}"               # checkpoint after every N epochs (0 = never)
   : "${CKPT_MODE:=sync}"             # sync: training waits | async: next epoch reads during the write
   : "${RESTORE:=1}"                  # read the last checkpoint back at the end (resume after failure)
+  : "${CKPT_CLEANUP:=1}"             # remove the checkpoints at the end (not measured); 0 = keep them
   local sz; sz=$(to_bytes "$TRAIN_SAMPLE_SIZE")
   local tree=$REMOTE_DIR/train-tree.txt mix=${TRAIN_SIZE_MIX:-$sz:1}
   local ddir=$((TRAIN_SAMPLES / 1000 + 1))
@@ -108,6 +109,7 @@ train_test() {
   fi
   if [ "$do_prep" = 1 ]; then
     log "writing the training dataset"
+    [ $S3 = 1 ] && PROG_OBJ=$TRAIN_SAMPLES
     # the parent directories first: with a shared volume the daemons split the treefile's directory lines between
     # them, so one daemon may create ai/train/dN before another one has created ai/train ("No such file")
     pod_mkdir /data/ai/train
@@ -147,6 +149,20 @@ train_test() {
     # shellcheck disable=SC2046
     if [ $S3 = 1 ]; then eb restore 1 ELBENCHO_HOSTS --s3fastget $(ck_args "$last" | sed 's/^-w /-r /')
     else eb restore 1 ELBENCHO_HOSTS $(ck_args "$last" | sed 's/^-d -w /-r /'); fi
+  fi
+  # every epoch wrote CKPT_SIZE per pod: remove them, so that runs do not pile up checkpoints on the storage
+  if [ "$CKPT_CLEANUP" = 1 ] && [ "$CKPT_EVERY" -gt 0 ]; then
+    if [ $S3 = 1 ]; then
+      log "removing the checkpoints (not measured): $AI_BUCKET/ckpt/ (CKPT_CLEANUP=0 to keep them)"
+      s3_prefix_delete ckpt-cleanup ckpt/ "$AI_BUCKET" 1 || warn "cleanup failed: checkpoints under $AI_BUCKET/ckpt/ stay"
+    elif [ "${PLAN:-0}" = 1 ]; then
+      plan_note "remove the checkpoints /data/ai-ckpt (CKPT_CLEANUP=1)"
+    else
+      log "removing the checkpoints (not measured): /data/ai-ckpt (CKPT_CLEANUP=0 to keep them)"
+      $K exec "$FULL-0" -c elbencho -- rm -rf /data/ai-ckpt </dev/null \
+        || warn "cleanup failed: /data/ai-ckpt stays on the volume"
+      $K exec "$FULL-0" -c elbencho -- test ! -e /data/ai-ckpt </dev/null && log "ckpt-cleanup: /data/ai-ckpt removed"
+    fi
   fi
 }
 
@@ -203,6 +219,7 @@ inference_test() {
       fi
       if [ "$do_prep" = 1 ]; then
         log "writing the model once ($MODEL_SIZE in $MODEL_SHARDS shards)"
+        PROG_MIB=$(( shard * MODEL_SHARDS / 1048576 ))
         local tr=(); if [ "$S3" = 0 ]; then tr=(--trunctosize); fi
         eb prepare-model 0 ELBENCHO_HOSTS --numhosts 1 -w ${tr[@]+"${tr[@]}"} -t "$LOAD_THREADS" -s "$shard" -b 16m ${d[@]+"${d[@]}"} "$model"
         ds_set ai-model "$MODEL_SIZE/$MODEL_SHARDS"

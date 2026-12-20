@@ -130,7 +130,17 @@ if [ "$PLAN" = 1 ]; then
   exit 0
 fi
 
+# A run that fails (die / Ctrl+C) skips finish: its object lists (*tree*.txt, up to 100s of MiB) are removed from the
+# controller pod all the same; the other files stay there for a look.
+on_fail_exit() {
+  local rc=$?
+  [ "$rc" = 0 ] && return 0
+  ctl "rm -f $REMOTE_DIR/*tree*.txt" </dev/null >/dev/null 2>&1 || true
+  printf '\033[1;33m[bench] WARNING:\033[0m run failed: its files stay in the controller pod, %s:%s\n' "$CTL" "$REMOTE_DIR" >&2
+  return 0
+}
 deploy
+trap on_fail_exit EXIT
 if [ "$TEST" = deploy ]; then
   print_deploy_instructions
   exit 0

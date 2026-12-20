@@ -87,6 +87,7 @@ eb_warmup() {
     a+=("$x")
   done
   log "phase '$name': ${WARMUP}s warmup with the same load (not measured)"
+  CUR_PHASE="$name-warmup"; CUR_HINT=$(quiet_hint "$@")
   # EXTRA_ARGS too: a rate limit (test 19) or another option of the measured phase applies to its warmup as well
   # shown live like the measured phase (a silent warmup of minutes looks like a hang)
   ctl_run "$(eb_cmd "$name-warmup" 0 "$hv" "${a[@]}") $EXTRA_ARGS" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
@@ -94,6 +95,13 @@ eb_warmup() {
   [ $rc = 0 ] || { warn "warmup of '$name' failed (exit $rc) - see $RUN_DIR/console.log"; tail -5 "$RUN_DIR/console.log" >&2; }
   [ $rc = 0 ] && : > "$RUN_DIR/.warm-$name"   # summary.csv warmup_s: only phases that really had a warmup
   return $rc
+}
+quiet_hint() {   # why an elbencho run can be quiet before its first live line
+  if [[ " $* " == *" --treefile "* ]]; then
+    echo "elbencho first sends the object list (treefile) to every daemon, which parses it: no live line until that is done (minutes with millions of entries)"
+  else
+    echo "elbencho connects to the daemons and starts its threads; live lines follow (or the storage does not answer)"
+  fi
 }
 phase_args_has() {   # phase_args_has <read|write> <args...>
   local kind=$1 a; shift
@@ -211,10 +219,12 @@ eb() {
   cmd=$(eb_cmd "$name" "$measured" "$hv" "$@")
   shown=$(eb_show "$cmd")
   log "phase '$name': $shown"
+  CUR_PHASE=$name; CUR_HINT=$(quiet_hint "$@")
   eb_record "$name" "$shown"
   if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_begin elbencho; fi
   ctl_run "$cmd" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
   if [ "$measured" = 1 ]; then CPU_POD_LIMIT=$hcnt cpu_end "$name"; fi
+  PROG_OBJ=""; PROG_MIB=""   # a total set for this phase only
   if [ "$rc" = 0 ]; then
     if [ "$is_wr" = 1 ]; then
       LAST_PHASE_WROTE=1; LAST_PHASE_NAME=$name
@@ -233,7 +243,7 @@ eb() {
 # same setup, no I/O) times the setup first, and the common start is 2 x that + 10 s ahead (START_DELAY=<s>
 # skips the dry run). When one run fails (or misses the start), its partner is stopped: it must not run alone.
 # A missed start is retried with a longer lead time.
-PAIR_SH='la=$D/.$NA.log lb=$D/.$NB.log oa=0 ob=0 LIVEP=0
+PAIR_SH='la=$D/.$NA.log lb=$D/.$NB.log oa=0 ob=0 LIVEP=0 lc=0
 late() { grep -qs "start time has already passed" "$la" "$lb"; }
 # live progress of both runs (LIVEP=1): the new complete lines of each log, prefixed with the phase name
 prog() {
@@ -245,12 +255,19 @@ prog() {
   if [ "$n" -gt "$ob" ]; then sed -n "$((ob + 1)),${n}p" "$lb" | sed "s/^/[$NB] /"; ob=$n; fi
   return 0
 }
+# countdown to the common start every 10 s (elbencho itself is silent until then)
+cdown() {
+  [ "$LIVEP" = 1 ] && [ "$S" -gt 0 ] || return 0
+  local n; n=$(date +%s)
+  if [ "$n" -lt "$S" ] && [ $((n - lc)) -ge 10 ]; then echo "common start in $((S - n))s (elbencho is setting up both runs)"; lc=$n; fi
+  return 0
+}
 both() {   # both <start time, 0 = none> [extra elbencho args]
   S=$1; shift
-  : > "$la"; : > "$lb"; oa=0; ob=0
+  : > "$la"; : > "$lb"; oa=0; ob=0; lc=$(date +%s)
   ra "$@" > "$la" 2>&1 & pa=$!
   rb "$@" > "$lb" 2>&1 & pb=$!
-  while kill -0 $pa 2>/dev/null && kill -0 $pb 2>/dev/null; do sleep 1; prog; done
+  while kill -0 $pa 2>/dev/null && kill -0 $pb 2>/dev/null; do sleep 1; prog; cdown; done
   if kill -0 $pa 2>/dev/null; then p1=$pb p2=$pa; else p1=$pa p2=$pb; fi   # p1 ended first
   st=0; wait $p1 || { st=1; kill -INT $p2 2>/dev/null; }   # elbencho then interrupts its services
   while kill -0 $p2 2>/dev/null; do sleep 1; prog; done
@@ -319,12 +336,16 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
   eb_record "$nb" "$sb"
   pre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' \
         "$REMOTE_DIR" "$na" "$nb" "$a" "$b" "$PAIR_SH")
+  CUR_PHASE="$na + $nb"; CUR_HINT=$(quiet_hint "$a")
   if [ "$delay" = auto ]; then
+    log "timing the setup of both runs with a dry run (no I/O)$([[ $a$b == *--treefile* ]] && echo ': connect + object list upload to every daemon')"
+    CUR_PHASE="dry run of $na + $nb"
     out=$(ctl_run "$pre"$'\n'"$PAIR_DRY") || { printf '%s\n' "$out" | tee -a "$RUN_DIR/console.log"; warn "dry run of '$na' + '$nb' failed"; return 1; }
     setup=$(printf '%s\n' "$out" | awk '/^setup-seconds /{print $2}')
     delay=$(( 2 * ${setup:-5} + 10 ))
     [[ "$a$b" == *--treefile* ]] && what="connect + treefile upload to every daemon"
     log "setup of both runs ($what) takes ${setup:-?}s -> common start in ${delay}s"
+    CUR_PHASE="$na + $nb"
   fi
   case "$delay" in ''|*[!0-9]*) die "START_DELAY must be auto or a number of seconds" ;; esac
   if [ "$WARMUP" -gt 0 ] && [[ $a == *" --timelimit "* ]]; then   # both runs together, WARMUP s, results discarded
@@ -333,12 +354,13 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     wb=$(printf '%s' "$b" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$nb\.#$REMOTE_DIR/$nb-warmup.#g; s# --livecsv [^ ]+##")
     wpre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' "$REMOTE_DIR" "$na-warmup" "$nb-warmup" "$wa" "$wb" "$PAIR_SH")
     log "phases '$na' + '$nb': ${WARMUP}s warmup with the same load (not measured)"
+    CUR_PHASE="$na + $nb warmup"
     if ctl_run "$wpre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log"; then : > "$RUN_DIR/.warm-$na"; : > "$RUN_DIR/.warm-$nb"
     else warn "warmup of '$na' + '$nb' failed - measuring anyway"; fi
     ctl "rm -f $REMOTE_DIR/$na-warmup.* $REMOTE_DIR/$nb-warmup.*" || true
   fi
   for try in 1 2 3; do
-    rc=0
+    rc=0; CUR_PHASE="$na + $nb"
     cpu_begin elbencho elbencho-2
     ctl_run "$pre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
     if [ "$rc" != 75 ]; then
@@ -360,9 +382,35 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
 # Run a shell script in the controller pod and stream its output; returns its exit code.
 # DETACH=1: the script runs detached (setsid/nohup) and its output is polled, so a dropped
 # kubectl connection (VPN, SSH, laptop sleep) does not stop the benchmark - we just reconnect.
+# HEARTBEAT: no phase may look like a hang. elbencho prints nothing while it connects to the daemons, uploads a
+# treefile to every one of them (S3 mixes, AI tests: millions of entries take minutes) or waits for a common
+# start, so after HEARTBEAT s without new output a status line goes to the screen (stderr: not into console.log).
+# CUR_PHASE / CUR_HINT (set by the caller) say what is running and why it can be quiet.
+heartbeat_line() {   # heartbeat_line <seconds since start> <seconds without output>
+  printf '\033[1;34m[bench]\033[0m ... still running%s: %ss so far, no new output for %ss%s\n' \
+    "${CUR_PHASE:+ ($CUR_PHASE)}" "$1" "$2" "${CUR_HINT:+ - $CUR_HINT}" >&2
+}
+# PROG_OBJ / PROG_MIB (set by the caller for an untimed phase such as prepare): what the phase writes in total.
+# Every elbencho live line then also says how far it is: "... 127452 objects; ... [14% of 898904, ~4m left]".
+prog_annotate() {
+  if [ -z "${PROG_OBJ:-}${PROG_MIB:-}" ]; then cat; return; fi
+  awk -v to="${PROG_OBJ:-0}" -v tm="${PROG_MIB:-0}" '
+    function dur(s) { s = int(s); return (s >= 3600) ? sprintf("%dh%02dm", s / 3600, s % 3600 / 60) : (s >= 60) ? sprintf("%dm%02ds", s / 60, s % 60) : s "s" }
+    { line = $0; add = "" }
+    to > 0 && match(line, /: [0-9]+ objects\/s; /) && match(line, /; [0-9]+ objects; /) {
+      d = substr(line, RSTART + 2, RLENGTH - 12) + 0; r = line; sub(/^[^:]*: /, "", r); r = r + 0
+      add = sprintf("  [%d%% of %d objects%s]", 100 * d / to, to, (r > 0 && d < to) ? ", ~" dur((to - d) / r) " left" : "") }
+    add == "" && tm > 0 && match(line, /; [0-9]+ MiB; /) {
+      d = substr(line, RSTART + 2, RLENGTH - 8) + 0; r = 0
+      if (match(line, / [0-9]+ MiB\/s; /)) r = substr(line, RSTART + 1, RLENGTH - 9) + 0
+      add = sprintf("  [%d%% of %d MiB%s]", 100 * d / tm, tm, (r > 0 && d < tm) ? ", ~" dur((tm - d) / r) " left" : "") }
+    { print line add; fflush() }'
+}
 ctl_run() {
   if [ "${PLAN:-0}" = 1 ]; then die "internal error: ctl_run called during PLAN=1"; fi
-  if [ "$DETACH" != 1 ]; then ctl "mkdir -p $REMOTE_DIR && $1"; return; fi
+  local t0 now last beat hb=${HEARTBEAT:-30}
+  t0=$(date +%s); last=$t0; beat=$t0
+  if [ "$DETACH" != 1 ]; then ctl "mkdir -p $REMOTE_DIR && $1"; return; fi   # attached: the output streams as it comes
   # unique id per call (ctl_run usually runs in a "| tee" subshell, so no shared counter)
   local d=$REMOTE_DIR id="job-$(date +%s)-$RANDOM$RANDOM" off=0 size rc meta down=0 lost=0
   # (only the nohup part goes to the background: a backgrounded "cat" would read /dev/null)
@@ -377,10 +425,14 @@ ctl_run() {
       [ $lost = 1 ] && log "connection restored - the benchmark kept running in the cluster"
       lost=0; down=0
       size=${meta% *}; rc=${meta#* }
+      now=$(date +%s)
       if [ "$size" -gt "$off" ]; then
-        $K exec "$CTL" -- bash -c "tail -c +$((off + 1)) $d/$id.out | head -c $((size - off))" 2>/dev/null && off=$size
+        $K exec "$CTL" -- bash -c "tail -c +$((off + 1)) $d/$id.out | head -c $((size - off))" 2>/dev/null | prog_annotate && { off=$size; last=$now; }
       fi
       if [ "$rc" != "-" ] && [ "$off" -ge "$size" ]; then trap - INT TERM; return "$rc"; fi
+      if [ "$hb" -gt 0 ] 2>/dev/null && [ $(( now - last )) -ge "$hb" ] && [ $(( now - beat )) -ge "$hb" ]; then
+        heartbeat_line "$(( now - t0 ))" "$(( now - last ))"; beat=$now
+      fi
     else
       [ $lost = 0 ] && warn "lost the connection to the cluster - the benchmark keeps running there; retrying every ${POLL}s"
       lost=1; down=$((down + POLL))
@@ -391,7 +443,15 @@ ctl_run() {
 }
 fetch() { # copy result files of this run from the controller
   local f
-  for f in $(ctl "ls -tr $REMOTE_DIR 2>/dev/null | grep -v '^job-'" || true); do   # oldest first -> phase order kept; job-* = ctl_run bookkeeping
-    ctl "cat $REMOTE_DIR/$f" > "$RUN_DIR/$f"; sleep 0.01
+  # oldest first -> phase order kept; job-* = ctl_run bookkeeping; *tree*.txt = object lists (can be 100s of MiB)
+  for f in $(ctl "ls -tr $REMOTE_DIR 2>/dev/null | grep -v -e '^job-' -e 'tree.*\.txt\$'" </dev/null || true); do
+    ctl "cat $REMOTE_DIR/$f" </dev/null > "$RUN_DIR/$f"; sleep 0.01
   done
+}
+# after fetch: the run's folder in the controller pod (results are copied, object lists can be large) is removed,
+# so that many runs do not fill the controller's ephemeral storage
+remote_cleanup() {
+  [ "${KEEP_REMOTE:-0}" = 1 ] && return 0
+  ctl "rm -rf $REMOTE_DIR" </dev/null >/dev/null 2>&1 || warn "could not remove $REMOTE_DIR in the controller pod"
+  return 0
 }
