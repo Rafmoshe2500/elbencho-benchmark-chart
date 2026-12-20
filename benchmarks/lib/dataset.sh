@@ -132,9 +132,9 @@ DS_VERIFY_ERR=""
 verify_files_pod() {   # verify_files_pod <pod> <first> <last> <exp1_bytes> <exp2_bytes> [exact|roundup4k]
   local pod=$1 f1=$2 f2=$3 e1=$4 e2=$5 mode=${6:-exact} cmd out s1 s2
   if [ "$f1" = "$f2" ]; then
-    cmd=$(printf 'stat -c %%s -- %q 2>/dev/null' "$f1")
+    cmd=$(printf 'timeout -s KILL 60 stat -c %%s -- %q 2>/dev/null' "$f1")
   else
-    cmd=$(printf 'stat -c %%s -- %q %q 2>/dev/null' "$f1" "$f2")
+    cmd=$(printf 'timeout -s KILL 60 stat -c %%s -- %q %q 2>/dev/null' "$f1" "$f2")
   fi
   if ! out=$($K exec --request-timeout=15s "$pod" -c elbencho -- bash -c "$cmd" </dev/null 2>/dev/null | tr -d '\r'); then
     echo "$pod: failed to stat $f1 / $f2 (missing or unreachable)"
@@ -383,9 +383,9 @@ aio_preflight() {
     if [ "${IODEPTH:-1}" -le 1 ] 2>/dev/null && [ "$TEST" != 15 ] && [ "$PRECOND" != steady ]; then return 0; fi
     local script out rc
     if [ "$FAMILY" = block ]; then
-      script='elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive /dev/elbencho 2>&1'
+      script='timeout -s KILL 120 elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive /dev/elbencho 2>&1'
     else
-      script='f=/data/.aio-check-$$; elbencho -w -s 64k -b 4k --nolive $f >/dev/null 2>&1 && elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive $f 2>&1; rc=$?; rm -f $f; exit $rc'
+      script='f=/data/.aio-check-$$; timeout -s KILL 120 elbencho -w -s 64k -b 4k --nolive $f >/dev/null 2>&1 && timeout -s KILL 120 elbencho -r --direct --iodepth 2 -s 64k -b 4k --nolive $f 2>&1; rc=$?; rm -f $f; exit $rc'
     fi
     out=$($K exec "$FULL-0" -c elbencho -- sh -c "$script" 2>&1) && rc=0 || rc=$?
     if [ "$rc" = 0 ]; then

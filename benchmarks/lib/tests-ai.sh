@@ -108,6 +108,9 @@ train_test() {
   fi
   if [ "$do_prep" = 1 ]; then
     log "writing the training dataset"
+    # the parent directories first: with a shared volume the daemons split the treefile's directory lines between
+    # them, so one daemon may create ai/train/dN before another one has created ai/train ("No such file")
+    pod_mkdir /data/ai/train
     eb prepare 0 ELBENCHO_HOSTS -d -w -t "${PREP_THREADS:-16}" "${common[@]}" -b "$([ $S3 = 1 ] && echo 16m || echo 1m)" "$BASE"
     ds_set ai-train "$sig"
   fi

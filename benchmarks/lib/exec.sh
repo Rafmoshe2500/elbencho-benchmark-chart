@@ -88,7 +88,8 @@ eb_warmup() {
   done
   log "phase '$name': ${WARMUP}s warmup with the same load (not measured)"
   # EXTRA_ARGS too: a rate limit (test 19) or another option of the measured phase applies to its warmup as well
-  ctl_run "$(eb_cmd "$name-warmup" 0 "$hv" "${a[@]}") $EXTRA_ARGS" >> "$RUN_DIR/console.log" 2>&1 || rc=$?
+  # shown live like the measured phase (a silent warmup of minutes looks like a hang)
+  ctl_run "$(eb_cmd "$name-warmup" 0 "$hv" "${a[@]}") $EXTRA_ARGS" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
   ctl "rm -f $REMOTE_DIR/$name-warmup.csv $REMOTE_DIR/$name-warmup.txt" || true
   [ $rc = 0 ] || { warn "warmup of '$name' failed (exit $rc) - see $RUN_DIR/console.log"; tail -5 "$RUN_DIR/console.log" >&2; }
   [ $rc = 0 ] && : > "$RUN_DIR/.warm-$name"   # summary.csv warmup_s: only phases that really had a warmup
@@ -232,21 +233,42 @@ eb() {
 # same setup, no I/O) times the setup first, and the common start is 2 x that + 10 s ahead (START_DELAY=<s>
 # skips the dry run). When one run fails (or misses the start), its partner is stopped: it must not run alone.
 # A missed start is retried with a longer lead time.
-PAIR_SH='la=$D/.$NA.log lb=$D/.$NB.log
+PAIR_SH='la=$D/.$NA.log lb=$D/.$NB.log oa=0 ob=0 LIVEP=0
 late() { grep -qs "start time has already passed" "$la" "$lb"; }
+# live progress of both runs (LIVEP=1): the new complete lines of each log, prefixed with the phase name
+prog() {
+  [ "$LIVEP" = 1 ] || return 0
+  local n
+  n=$(wc -l < "$la" 2>/dev/null || echo 0)
+  if [ "$n" -gt "$oa" ]; then sed -n "$((oa + 1)),${n}p" "$la" | sed "s/^/[$NA] /"; oa=$n; fi
+  n=$(wc -l < "$lb" 2>/dev/null || echo 0)
+  if [ "$n" -gt "$ob" ]; then sed -n "$((ob + 1)),${n}p" "$lb" | sed "s/^/[$NB] /"; ob=$n; fi
+  return 0
+}
 both() {   # both <start time, 0 = none> [extra elbencho args]
   S=$1; shift
+  : > "$la"; : > "$lb"; oa=0; ob=0
   ra "$@" > "$la" 2>&1 & pa=$!
   rb "$@" > "$lb" 2>&1 & pb=$!
-  while kill -0 $pa 2>/dev/null && kill -0 $pb 2>/dev/null; do sleep 1; done
+  while kill -0 $pa 2>/dev/null && kill -0 $pb 2>/dev/null; do sleep 1; prog; done
   if kill -0 $pa 2>/dev/null; then p1=$pb p2=$pa; else p1=$pa p2=$pb; fi   # p1 ended first
   st=0; wait $p1 || { st=1; kill -INT $p2 2>/dev/null; }   # elbencho then interrupts its services
+  while kill -0 $p2 2>/dev/null; do sleep 1; prog; done
   wait $p2 || st=1
   return $st
+}
+# the rest of both logs (the result tables): all of it without live progress, else only the lines not shown yet
+rest() {
+  if [ "$LIVEP" = 1 ]; then
+    prog
+    sed -n "$((oa + 1)),\$p" "$la" | sed "s/^/[$NA] /"; sed -n "$((ob + 1)),\$p" "$lb" | sed "s/^/[$NB] /"
+  else
+    cat "$la" "$lb"
+  fi
 }'
 PAIR_DRY='t0=$(date +%s); both 0 --dryrun; st=$?; [ $st = 0 ] || cat "$la" "$lb"
 echo "setup-seconds $(( $(date +%s) - t0 ))"; rm -f "$la" "$lb"; exit $st'
-PAIR_RUN='both $(( $(date +%s) + DELAY )); st=$?; cat "$la" "$lb"; late && st=75; rm -f "$la" "$lb"; exit $st'
+PAIR_RUN='LIVEP=$LIVEP_ON; echo "both runs start together in ${DELAY}s (live lines: [$NA] / [$NB])"; both $(( $(date +%s) + DELAY )); st=$?; rest; late && st=75; rm -f "$la" "$lb"; exit $st'
 eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd phase names)
   local na=$1 a=$2 nb=$3 b=$4 delay=$START_DELAY pre out setup what=connect try rc=0
   a=${a//\\\$S/\$S}; b=${b//\\\$S/\$S}   # let the remote shell expand the common start time
@@ -311,14 +333,14 @@ eb_pair() {   # eb_pair <name-a> <cmd-a> <name-b> <cmd-b>   (names: the eb_cmd p
     wb=$(printf '%s' "$b" | sed -E "s/--timelimit [0-9]+/--timelimit $WARMUP/; s#$REMOTE_DIR/$nb\.#$REMOTE_DIR/$nb-warmup.#g; s# --livecsv [^ ]+##")
     wpre=$(printf 'D=%q NA=%q NB=%q\nra() { exec %s "$@"; }\nrb() { exec %s "$@"; }\n%s' "$REMOTE_DIR" "$na-warmup" "$nb-warmup" "$wa" "$wb" "$PAIR_SH")
     log "phases '$na' + '$nb': ${WARMUP}s warmup with the same load (not measured)"
-    if ctl_run "$wpre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" >> "$RUN_DIR/console.log" 2>&1; then : > "$RUN_DIR/.warm-$na"; : > "$RUN_DIR/.warm-$nb"
+    if ctl_run "$wpre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log"; then : > "$RUN_DIR/.warm-$na"; : > "$RUN_DIR/.warm-$nb"
     else warn "warmup of '$na' + '$nb' failed - measuring anyway"; fi
     ctl "rm -f $REMOTE_DIR/$na-warmup.* $REMOTE_DIR/$nb-warmup.*" || true
   fi
   for try in 1 2 3; do
     rc=0
     cpu_begin elbencho elbencho-2
-    ctl_run "$pre"$'\n'"DELAY=$delay"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
+    ctl_run "$pre"$'\n'"DELAY=$delay LIVEP_ON=$LIVE"$'\n'"$PAIR_RUN" 2>&1 | tee -a "$RUN_DIR/console.log" || rc=$?
     if [ "$rc" != 75 ]; then
       CPU_SKIP_S=$delay cpu_end "$na" "$nb"
       if [ "$rc" = 0 ] && [[ " $a $b " == *" -w "* || " $a $b " == *" --write "* ]]; then
