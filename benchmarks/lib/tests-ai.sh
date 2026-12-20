@@ -66,15 +66,16 @@ train_test() {
     ctl "mkdir -p $REMOTE_DIR && echo '$mix' | tr ',' '\n' | awk -v n=$TRAIN_SAMPLES -v nd=$ddir -v s3=$S3 '
       function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;else if(u==\"g\")v*=1073741824;return int(v)}
       { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
-      END { srand(7); if (!s3) { print \"d ai\"; print \"d ai/train\"; for(d=0;d<nd;d++) printf \"d ai/train/d%d\\n\", d }
-            for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break }
+      function rnd(){ x=(16807*x)%2147483647; return x/2147483647 }
+      END { x=7; if (!s3) { print \"d ai\"; print \"d ai/train\"; for(d=0;d<nd;d++) printf \"d ai/train/d%d\\n\", d }
+            for(i=0;i<n;i++){ r=rnd()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break }
               printf \"f %d %s/d%d/s%d\\n\", s[j], (s3?\"train\":\"ai/train\"), i%nd, i } }' > $tree"
     total=$(ctl "awk '\$1==\"f\"{s+=\$2} END{print s}' $tree")
   fi
   log "training dataset: $TRAIN_SAMPLES samples ($TRAIN_PRESET, ${TRAIN_SIZE_MIX:-$TRAIN_SAMPLE_SIZE}), $(hr "$total") total"
 
   ai_mkbucket
-  local sig="tree=$TRAIN_PRESET,$mix,n=$TRAIN_SAMPLES,direct=$TRAIN_DIRECT" do_prep=0
+  local sig="tree=$TRAIN_PRESET,$mix,n=$TRAIN_SAMPLES,direct=$TRAIN_DIRECT,gen=pm" do_prep=0   # gen=pm: see mix_test
   if need_prepare ai-train "$sig"; then
     do_prep=1
     if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes (ai-train: marker missing/changed or PREPARE=always)"; fi

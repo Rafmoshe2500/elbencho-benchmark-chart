@@ -147,9 +147,12 @@ mix_test() {
     ctl "mkdir -p $REMOTE_DIR && echo '$BS_MIX' | tr ',' '\n' | awk -v n=$MIX_OBJECTS '
       function b(x){u=tolower(substr(x,length(x)));v=x+0;if(u==\"k\")v*=1024;else if(u==\"m\")v*=1048576;return v}
       { split(\$0,a,\":\"); s[NR]=b(a[1]); w[NR]=(a[2]==\"\"?1:a[2]); tw+=w[NR]; k=NR }
-      END { srand(42); for(i=0;i<n;i++){ r=rand()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
+      function rnd(){ x=(16807*x)%2147483647; return x/2147483647 }
+      END { x=42; for(i=0;i<n;i++){ r=rnd()*tw; c=0; for(j=1;j<=k;j++){ c+=w[j]; if(r<c) break } printf \"f %d d%d/o%d\\n\", s[j], i%100, i } }' > $tree && wc -l < $tree" >/dev/null
   fi
-  local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS" do_prep=0 last_i
+  # tree=pm: the object list comes from a seeded generator of its own (awk's srand(seed) is not reproducible in
+  # mawk, the awk of Debian/Ubuntu images: datasets written from such a list do not match the next run's list)
+  local sig="$BUCKETS_PATH,mix=$BS_MIX,n=$MIX_OBJECTS,pods=$PODS,tree=pm" do_prep=0 last_i
   if need_prepare "$prefix" "$sig"; then
     do_prep=1
     if [ "${PLAN:-0}" = 1 ]; then plan_add_prep_note "yes ($prefix: marker missing/changed or PREPARE=always for $sig)"; fi
@@ -217,7 +220,8 @@ mix_size_note() {
 # PUT, GET and DELETE of PGD_OBJECTS objects of random size (OBJ_CLASS range), every object once per phase.
 # The object list (treefile) gives every object its own size; --treerand mixes the sizes over the threads, and
 # -b = the largest size makes every object one request. Each cell uses its own key prefix.
-PGD_AWK='BEGIN { srand(seed); for (i = 0; i < n; i++) { s = lo + int(rand() * (hi - lo + 1)); if (s > hi) s = hi; t += s
+PGD_AWK='function rnd() { x = (16807 * x) % 2147483647; return x / 2147483647 }
+BEGIN { x = seed % 2147483646 + 1; for (i = 0; i < n; i++) { s = lo + int(rnd() * (hi - lo + 1)); if (s > hi) s = hi; t += s
   printf "f %d d%d/o%d\n", s, i % 100, i > f } close(f); printf "%d %.0f\n", n, t }'
 pgd_test() {
   local lo hi tree out nobj bucket="$BUCKET_PREFIX-matrix" pfx c phases="${PGD_PHASES:-all}"
