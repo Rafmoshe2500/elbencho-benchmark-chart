@@ -66,6 +66,7 @@ FRESH_CLEANUP|1|dataset|S3 WRITE_MODE=fresh cleanup: 1/multidel (list + DeleteOb
 MIX_MODE|auto|dataset|S3 mixes 05-07: tree = one reader and one writer run over an object list (exact size mix per request; the list costs ~100 B RAM per object in every daemon and ~5 s per million objects per run), split = one reader and one writer run per size of BS_MIX (threads split by the weights, no list: for large datasets), auto = tree up to MIX_TREE_MAX objects, split above
 MIX_TREE_MAX|2000000|dataset|S3 mixes: the largest object count MIX_MODE=auto runs as tree
 PREP_IODEPTH|16|dataset|S3 split mixes: PUTs in flight per prepare thread (async prepare)
+CLEANUP_PAR|16|dataset|S3 cleanups (WRITE_MODE=fresh, mix writers): parallel list + DeleteObjects processes in every daemon pod; the work is split over all pods
 MIX_CLEANUP|1|dataset|S3 mixes 05-07: 1 = remove the objects the writers created (<bucket>/mix-NN/w/) after the run, 0 = keep them
 
 # measurement quality

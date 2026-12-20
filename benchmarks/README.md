@@ -1328,12 +1328,21 @@ test). Now it is chosen:
 A `fresh` run that finishes the whole dataset before `DURATION` says so: raise `DATASET_SIZE` for a longer
 measurement.
 
-**S3 cleanup of a `fresh` run.** Every thread writes under its own prefix `fresh/<run>/r<rank>/`. These prefixes are
-dealt round-robin to every service instance of every pod (2 per pod), and each instance lists and deletes
-(DeleteObjects, 1000 keys per request) its prefixes, all at the same time: more pods delete faster. A line every
-5 s shows `fresh-cleanup: N of M thread prefixes deleted`; at the end a listing checks that nothing is left (if
-something is, one more pass over the whole prefix). `FRESH_CLEANUP=0` skips the delete; `FRESH_CLEANUP=parallel`
-deletes key by key (`-F`) on all pods, for S3 without DeleteObjects. The read tests prepare their dataset again after an nfs / xfs `fresh` run.
+**S3 cleanup of a `fresh` run.** A fresh run can leave millions of objects, and one list + delete process
+manages only a few thousand objects/s, so the delete would take hours. Instead it runs inside the daemon pods:
+every thread's keys (`fresh/<run>/r<rank>/d0/r<rank>-f<i>`) are split 10 ways by the first digit of `<i>`, these key
+ranges are dealt to all pods, and every pod deletes `CLEANUP_PAR` (16) ranges at a time (list + DeleteObjects,
+1000 keys per request). More pods delete faster. The job runs detached in the pods (a dropped `kubectl` connection
+does not stop it; Ctrl+C does), and every 5 s a line shows how far it is:
+```
+fresh-cleanup: 1280 key ranges under <bucket>/fresh/20261220-210418/ on 4 pod(s), 16 parallel deletes per pod
+fresh-cleanup: 630 of 1280 key ranges done, 76238 objects deleted (7641/s), ~15s left, 15s
+fresh-cleanup: 244606 objects deleted in 41s
+fresh-cleanup: nothing left under <bucket>/fresh/20261220-210418/
+```
+At the end a listing checks that nothing is left (if something is, one more pass over the whole prefix).
+`FRESH_CLEANUP=0` skips the delete; `FRESH_CLEANUP=parallel` deletes key by key (`-F`) on all pods, for S3
+without DeleteObjects (slow: it tries every key of the dataset). The read tests prepare their dataset again after an nfs / xfs `fresh` run.
 
 ## How the 70/30 mixes work
 
@@ -1402,7 +1411,7 @@ The test names keep "70" (they name the default); the ratio of the run is in `pa
 
   **Cleanup.** The writers create new objects under `<BUCKET_PREFIX>-mix/mix-NN/w/`. They are removed after the
   run (list + DeleteObjects, not measured, with a check that nothing is left), so that every run writes new keys.
-  In `split` mode the delete runs per writer thread prefix on all pods at the same time (as for `WRITE_MODE=fresh`).
+  In `split` mode the delete runs in all pods at the same time, with progress (as for `WRITE_MODE=fresh`).
   `MIX_CLEANUP=0` keeps them. The read dataset (`mix-NN/r/`) stays for the next run.
 
 ## Async IO blocked (`io_getevents failed ... Operation not permitted`)

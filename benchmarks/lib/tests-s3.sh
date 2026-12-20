@@ -565,50 +565,78 @@ s3_prefix_delete() {
   return 0
 }
 
-# s3_rank_delete <step> <prefix> <bucket path> <buckets> <sub-prefix>...: like s3_prefix_delete, for objects that
-# elbencho names by thread rank (<prefix>r<rank>/... - pass the r<rank>/ sub-prefixes, see s3_rank_prefixes): the
-# sub-prefixes are dealt round-robin to every service instance of every pod, and each of them lists and deletes
-# (DeleteObjects, 1000 keys per request) its own, all at the same time - more pods, faster delete. Ends with the
-# same "nothing left" listing of <prefix>.
+# s3_rank_delete <step> <prefix> <bucket path> <buckets> <rank-prefix>...: remove the objects that elbencho wrote
+# with -n 1 (keys <prefix>r<rank>/d0/r<rank>-f<i>), as fast as the storage allows, with progress on screen.
+#  - work units: every rank prefix split 10 ways by the first digit of the object number (r5/d0/r5-f0 .. -f9:
+#    disjoint, as numbers have no leading zero), so even a few big ranks give many units;
+#  - the units are dealt round-robin to every daemon pod; each pod runs a detached job (survives a dropped
+#    kubectl connection) with CLEANUP_PAR parallel list + DeleteObjects (1000 keys per request) processes,
+#    using the S3 settings of its own container. More pods, more parallel deletes;
+#  - every POLL s one line: units done, objects deleted, objects/s, ETA;
+#  - at the end a listing checks that nothing is left under <prefix> (if something is: one more pass).
 s3_rank_prefixes() { local r; for ((r = 0; r < $2; r++)); do printf '%sr%d/\n' "$1" "$r"; done; }   # <prefix> <ranks>
 s3_rank_delete() {
-  local step=$1 p=$2 bp=$3 nb=$4 left list; shift 4
-  list=$(printf '%q ' "$@")
+  local step=$1 p=$2 bp=$3 nb=$4; shift 4
+  local units=() rp r d i np=$PODS par=${CLEANUP_PAR:-16} jd left
+  for rp in "$@"; do r=${rp%/}; r=${r##*/}; for d in 0 1 2 3 4 5 6 7 8 9; do units+=("${rp}d0/$r-f$d"); done; done
+  [ "$np" -gt "${#units[@]}" ] && np=${#units[@]}
   if [ "${PLAN:-0}" = 1 ]; then
     plan_add_untimed prep "$step"
-    plan_record_step "$step" unmeasured 0 0 "untimed" "$# thread prefixes under $p, dealt to all $((PODS * INSTANCES)) service instances in parallel, each: elbencho \$ELBENCHO_S3 --hosts <instance> -t $nb --s3multidel 1000 --s3objprefix $p""r<rank>/ $bp" prep
+    plan_record_step "$step" unmeasured 0 0 "untimed" "${#units[@]} key ranges under $p ($# thread prefixes x 10), dealt to $np pod(s), $par in parallel per pod, each: elbencho \$ELBENCHO_S3 -t $nb --s3multidel 1000 --s3objprefix ${p}r<rank>/d0/r<rank>-f<digit> $bp" prep
     return 0
   fi
-  CUR_PHASE=$step; CUR_HINT="deleting the objects under <bucket>/$p on all service instances"
-  # remote side: one background worker per service instance; progress every 5 s; a failed prefix fails the step
-  ctl_run "$(cat <<SH
-L=($list); BP=$(printf '%q' "$bp"); NB=$nb; R=\${#L[@]}; T=\$(mktemp -d)
-mapfile -t H < <(for v in \$(compgen -v ELBENCHO_HOSTS | sort -V); do printf '%s\n' "\${!v//,/\$'\n'}"; done | grep .)
-W=\${#H[@]}; [ \$W -gt \$R ] && W=\$R
-echo "$step: \$R thread prefixes under <bucket>/$p, \$W parallel workers (\${#H[@]} service instances)"
-pids=()
-for ((w = 0; w < W; w++)); do
-  ( for ((r = w; r < R; r += W)); do
-      elbencho $S3_AUTH --hosts "\${H[w]}" --nolive -t \$NB --s3multidel 1000 --s3objprefix "\${L[r]}" \$BP > \$T/w\$w.log 2>&1 \
-        || { echo "$step: deleting \${L[r]} via \${H[w]} failed:"; tail -5 \$T/w\$w.log; exit 1; }
-      : > \$T/done.\$r
-    done ) &
-  pids+=(\$!)
-done
-t0=\$(date +%s); last=\$t0
-while :; do
-  alive=0; for pid in "\${pids[@]}"; do kill -0 \$pid 2>/dev/null && alive=1; done
-  [ \$alive = 1 ] || break
-  now=\$(date +%s)
-  if [ \$((now - last)) -ge 5 ]; then echo "$step: \$(ls \$T | grep -c '^done\.') of \$R thread prefixes deleted (\$((now - t0))s)"; last=\$now; fi
-  sleep 1
-done
-fail=0; for pid in "\${pids[@]}"; do wait \$pid || fail=1; done
-echo "$step: \$(ls \$T | grep -c '^done\.') of \$R thread prefixes deleted in \$((\$(date +%s) - t0))s"
-rm -rf \$T
-exit \$fail
+  jd="/tmp/eb-del-$RUN_ID-$step"
+  log "$step: ${#units[@]} key ranges under <bucket>/$p on $np pod(s), $par parallel deletes per pod"
+  # start one detached job per pod
+  for ((i = 0; i < np; i++)); do
+    { cat <<SH
+cd $jd || exit 1
+del() {
+  local out rc n
+  out=\$(elbencho $S3_AUTH --nolive -t $nb --s3multidel 1000 --s3objprefix "\$1" $(printf '%q' "$bp") 2>&1); rc=\$?
+  n=\$(printf '%s\n' "\$out" | awk '/Objects total/ { n = \$NF } END { print n + 0 }')
+  if [ \$rc = 0 ]; then echo "\$n" >> done; else echo "\$1: \$(printf '%s\n' "\$out" | grep -v '^ *\$' | tail -3 | tr '\n' ' ')" >> fail; fi
+}
+export -f del
+xargs -P $par -n 1 bash -c 'del "\$0"' < units
+echo \$? > rc
 SH
-)" 2>&1 | tee -a "$RUN_DIR/console.log" || return 1
+    } > "$RUN_DIR/.del-$i.sh"
+    for ((r = i; r < ${#units[@]}; r += np)); do printf '%s\n' "${units[r]}"; done > "$RUN_DIR/.del-$i.units"
+    $K exec "$FULL-$i" -c elbencho -- bash -c "rm -rf $jd && mkdir -p $jd && : > $jd/done && : > $jd/fail" </dev/null \
+      && $K exec -i "$FULL-$i" -c elbencho -- bash -c "cat > $jd/run.sh" < "$RUN_DIR/.del-$i.sh" \
+      && $K exec -i "$FULL-$i" -c elbencho -- bash -c "cat > $jd/units" < "$RUN_DIR/.del-$i.units" \
+      && $K exec "$FULL-$i" -c elbencho -- bash -c "cd $jd && { nohup setsid bash run.sh > out 2>&1 < /dev/null & }" </dev/null \
+      || { warn "$step: could not start the delete in pod $FULL-$i"; return 1; }
+    rm -f "$RUN_DIR/.del-$i.sh" "$RUN_DIR/.del-$i.units"
+  done
+  # Ctrl+C stops the delete in the pods as well
+  trap 'for ((i = 0; i < np; i++)); do $K exec "$FULL-$i" -c elbencho -- bash -c "pkill -f \"$jd\" ; pkill -f \"s3objprefix $p\"" </dev/null >/dev/null 2>&1 & done; wait; exit 130' INT TERM
+  local t0 now st fin nu no nf line tot=${#units[@]} last_no=0 last_t eta rate
+  t0=$(date +%s); last_t=$t0
+  while :; do
+    sleep "${POLL:-5}"
+    st=$(for ((i = 0; i < np; i++)); do
+           $K exec "$FULL-$i" -c elbencho -- bash -c "cd $jd 2>/dev/null && echo \$(cat rc 2>/dev/null || echo -) \$(wc -l < done) \$(awk '{ s += \$1 } END { print s + 0 }' done) \$(wc -l < fail) || echo x 0 0 0" </dev/null 2>/dev/null | tr -d '\r' &
+         done; wait)
+    fin=$(awk '$1 != "-" && $1 != "x"' <<< "$st" | grep -c .); nu=$(awk '{ s += $2 } END { print s + 0 }' <<< "$st")
+    no=$(awk '{ s += $3 } END { print s + 0 }' <<< "$st"); nf=$(awk '{ s += $4 } END { print s + 0 }' <<< "$st")
+    now=$(date +%s)
+    rate=$(( (no - last_no) / ( now - last_t > 0 ? now - last_t : 1 ) )); last_no=$no; last_t=$now
+    eta=""; [ "$nu" -gt 0 ] && [ "$nu" -lt "$tot" ] && eta=", ~$(plan_fmt_dur $(( (now - t0) * (tot - nu) / nu ))) left"
+    line="$step: $nu of $tot key ranges done, $no objects deleted ($rate/s)$eta, $((now - t0))s"
+    [ "$nf" -gt 0 ] && line="$line, $nf FAILED"
+    echo "$line" | tee -a "$RUN_DIR/console.log"
+    [ "$fin" -ge "$np" ] && break
+    if [ "$(grep -c '^x' <<< "$st")" -gt 0 ] && [ $((now - t0)) -gt 60 ] && [ "$nu" = 0 ]; then warn "$step: cannot read the progress of the delete in the pods"; fi
+  done
+  trap - INT TERM
+  log "$step: $no objects deleted in $(plan_fmt_dur $(( $(date +%s) - t0 )))"
+  if [ "$nf" -gt 0 ]; then
+    for ((i = 0; i < np; i++)); do $K exec "$FULL-$i" -c elbencho -- bash -c "head -3 $jd/fail" </dev/null 2>/dev/null; done | head -5 | sed 's/^/  /' >&2
+  fi
+  for ((i = 0; i < np; i++)); do $K exec "$FULL-$i" -c elbencho -- rm -rf "$jd" </dev/null >/dev/null 2>&1 & done; wait
+  [ "$nf" -gt 0 ] && return 1
   left=$(ctl "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" --nolive -t $nb --s3listobj 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$bp") 2>&1 && echo LIST-OK" </dev/null \
          | tr -d '\r' | awk '/Objects total/ { n = $NF } /^LIST-OK$/ { ok = 1 } END { print ok ? n + 0 : "?" }')
   case "$left" in
