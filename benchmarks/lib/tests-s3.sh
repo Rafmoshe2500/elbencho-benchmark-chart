@@ -415,22 +415,37 @@ post_summary() {
 s3_fresh() {   # s3_fresh <size args: -n 1 -N n -s size -b block>
   local p="fresh/$RUN_ID/" rc=0 nb=$BUCKETS
   if [ "${PLAN:-0}" = 1 ]; then
-    plan_add_prep_note "no (WRITE_MODE=fresh writes new keys under <bucket>/$p and removes them afterwards)"
+    case "$FRESH_CLEANUP" in
+      0|none|off) plan_add_prep_note "no (WRITE_MODE=fresh writes new keys under <bucket>/$p; FRESH_CLEANUP=$FRESH_CLEANUP skips deletion)" ;;
+      parallel)   plan_add_prep_note "no (WRITE_MODE=fresh writes new keys under <bucket>/$p and removes them in parallel across all pods)" ;;
+      *)          plan_add_prep_note "no (WRITE_MODE=fresh writes new keys under <bucket>/$p and removes them afterwards)" ;;
+    esac
   fi
-  log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s), removed afterwards"
+  log "WRITE_MODE=fresh: new keys under <bucket>/$p, every object written once (at most ${DURATION}s)"
   eb "$TNAME" 1 ELBENCHO_HOSTS -w -t "$THREADS" --iodepth "$IODEPTH" "$@" --s3objprefix "$p" --timelimit "$DURATION" "$BUCKETS_PATH" || rc=$?
+  case "$FRESH_CLEANUP" in
+    0|none|off)
+      log "FRESH_CLEANUP=$FRESH_CLEANUP: skipping object cleanup — objects remain under <bucket>/$p (remove via storage UI/Trash/Lifecycle)"
+      return $rc ;;
+    parallel)
+      log "removing the objects of the fresh run in parallel across all $PODS pod(s) (not measured): <bucket>/$p"
+      eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
+        || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"
+      if [ "${PLAN:-0}" != 1 ]; then ctl "rm -f $REMOTE_DIR/fresh-cleanup.csv $REMOTE_DIR/fresh-cleanup.txt" || true; fi
+      return $rc ;;
+  esac
   # Remove every object under the prefix, whatever each thread managed to write: list + DeleteObjects (batches of
   # 1000) from one daemon, one thread per bucket. S3 without DeleteObjects: key by key over all -N keys of every thread.
   [ "$LAYOUT" = single ] && nb=1
-  log "removing the objects of the fresh run (not measured): list + delete everything under <bucket>/$p"
+  log "removing the objects of the fresh run (not measured): list + delete everything under <bucket>/$p (FRESH_CLEANUP=0 to skip)"
   if [ "${PLAN:-0}" = 1 ]; then
     plan_add_untimed prep "fresh-cleanup"
     plan_record_step "fresh-cleanup" unmeasured 0 0 "untimed" \
       "elbencho \$ELBENCHO_S3 --hosts \"\${ELBENCHO_HOSTS%%,*}\" -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" prep
     return 0
   fi
-  if ! ctl_run "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" --nolive -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" \
-       >> "$RUN_DIR/console.log" 2>&1; then
+  if ! ctl_run "elbencho $S3_AUTH --hosts \"\${ELBENCHO_HOSTS%%,*}\" $LIVE_FLAGS --liveint $LIVE_INT -t $nb --s3multidel 1000 --s3objprefix $(printf '%q' "$p") $(printf '%q' "$BUCKETS_PATH")" \
+       2>&1 | tee -a "$RUN_DIR/console.log"; then
     warn "multi-object delete failed - deleting key by key"
     eb fresh-cleanup 0 ELBENCHO_HOSTS -F --nodelerr -t "$THREADS" "$@" --s3objprefix "$p" "$BUCKETS_PATH" \
       || warn "cleanup failed: objects under <bucket>/$p stay (remove them with your S3 tools)"

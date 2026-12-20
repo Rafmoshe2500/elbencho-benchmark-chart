@@ -64,6 +64,7 @@ init_global_defaults() {
 : "${LIVE_INT:=}"              # ms between live samples (console + <phase>.live time series). Default: ~30 samples per phase, 1000-5000
 : "${WRITE_MODE:=overwrite}"   # write tests: 03 (nfs, xfs), 01 03 09 (s3). overwrite = rewrite an existing, prepared dataset
                                # fresh = write data that did not exist before (new files / new object keys, removed afterwards)
+: "${FRESH_CLEANUP:=1}"        # S3 WRITE_MODE=fresh cleanup: 1|multidel (list+DeleteObjects), parallel (all pods -F), 0|none|off (skip)
 : "${HELM_ARGS:=}"             # extra helm args, e.g. "--set tolerations[0].operator=Exists"
 : "${RESULTS_DIR:=$BENCH_DIR/results}"
 [[ $TEST == 18 || $TEST == pgd ]] && : "${WAIT_TIMEOUT:=30m}"   # the matrix goes up to 1024 pods
@@ -202,6 +203,7 @@ validate_params() {
 [[ $TEST == 18 || $TEST == pgd ]] && : "${WARMUP:=0}"
 : "${WARMUP:=30}"
 case "$WRITE_MODE" in overwrite|fresh) ;; *) die "WRITE_MODE must be overwrite or fresh, got '$WRITE_MODE'" ;; esac
+case "$FRESH_CLEANUP" in 1|multidel|0|none|off|parallel) ;; *) die "FRESH_CLEANUP must be 1|multidel, parallel, or 0|none|off, got '$FRESH_CLEANUP'" ;; esac
 for v in WARMUP REPEATS STEADY_COV STEADY_DRIFT; do [ "${!v}" -ge 0 ] 2>/dev/null || die "$v must be a whole number >= 0, got '${!v}'"; done
 [ "$REPEATS" -ge 1 ] || die "REPEATS must be >= 1"
 [[ $NET_MAX_PCT =~ ^[0-9]+$ ]] && [ "$NET_MAX_PCT" -ge 1 ] && [ "$NET_MAX_PCT" -le 100 ] || die "NET_MAX_PCT must be a whole percent 1..100, got '$NET_MAX_PCT'"
@@ -240,7 +242,7 @@ PARAM_KEYS=(
   DATASET_PODS DEV_SIZE STORAGE_CACHE CACHE_FACTOR BLOCKVARPCT DETACH AIO RANGE_BS START_DELAY
   OBJ_CLASS PGD_OBJECTS PGD_PHASES MATRIX_ID MATRIX_SEQ MATRIX_MODE MATRIX_DELETE MATRIX_SEED MATRIX_LARGE MATRIX_SMALL
   WARMUP COOLDOWN COOLDOWN_CMD_SET REST PRECOND PRECOND_BS PRECOND_ROUND_S PRECOND_MAX_ROUNDS
-  REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT SKEW_MAX_PCT LIVE_INT WRITE_MODE
+  REPEATS REPEAT_ID REPEAT_IDX STEADY_COV STEADY_DRIFT SKEW_MAX_PCT LIVE_INT WRITE_MODE FRESH_CLEANUP
   NET_GBPS NET_MAX_PCT NET_IFACE FIND_REFINE SWEEP_PODS_PER_NODE CURVE_PCTS LAT_PODS
 )
 

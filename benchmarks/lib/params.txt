@@ -61,6 +61,7 @@ CACHE_FACTOR|2|dataset|Dataset should be at least CACHE_FACTOR x STORAGE_CACHE
 CACHE_CHECK|warn|dataset|Action when dataset < CACHE_FACTOR x STORAGE_CACHE: warn, fail or off
 BLOCKVARPCT|- (100)|dataset|% of each written block filled with random data (100=incompressible, 50=~2:1, 0=dedup)
 WRITE_MODE|overwrite|dataset|Write tests (03 file, 01/03/09 S3): overwrite existing dataset or fresh new files/keys
+FRESH_CLEANUP|1|dataset|S3 WRITE_MODE=fresh cleanup: 1/multidel (DeleteObjects), parallel (all pods), or 0/none/off (skip, delete via storage UI/Trash)
 
 # measurement quality
 WARMUP|30 (test 18: 0)|measurement quality|Seconds of unmeasured load before each timed measured phase (0 = off)
